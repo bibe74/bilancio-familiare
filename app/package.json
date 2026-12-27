@@ -1,0 +1,38 @@
+{
+  "name": "bilancio-familiare",
+  "type": "module",
+  "version": "0.0.1",
+  "engines": {
+    "node": ">=22.23.4"
+  },
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "astro": "astro",
+    "db:migrate": "node scripts/migrate.mjs",
+    "test": "node --test",
+    "test:auth": "node scripts/auth-smoke.mjs",
+    "test:ledger": "node scripts/ledger-smoke.mjs",
+    "test:ledger-ui": "node scripts/ledger-ui-smoke.mjs",
+    "test:transfers": "node scripts/transfer-smoke.mjs",
+    "test:grandmas": "node scripts/grandma-smoke.mjs",
+    "test:statement-import": "node scripts/statement-import-smoke.mjs",
+    "test:excel-reconciliation": "node scripts/excel-reconciliation-smoke.mjs"
+  },
+  "dependencies": {
+    "@astrojs/node": "^11.2.2",
+    "astro": "^7.5.3",
+    "exceljs": "^4.4.0",
+    "mssql": "^12.8.9",
+    "pdfjs-dist": "^6.5.438"
+  },
+  "overrides": {
+    "unzipper": "^0.12.5",
+    "uuid": "^11.1.1",
+    "svgo": {
+      "css-select": "^7.0.0"
+    },
+    "css-what": "^8.1.0"
+  }
+}

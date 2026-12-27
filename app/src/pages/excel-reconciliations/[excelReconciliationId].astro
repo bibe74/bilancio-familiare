@@ -1,0 +1,399 @@
+---
+import sql from 'mssql';
+import type { ExcelWorksheetData } from '../../../shared/excel-reconciliation.mjs';
+import { getDatabasePool } from '../../lib/db';
+
+const rawId = Astro.params.excelReconciliationId ?? '';
+const validId = /^\d{1,19}$/.test(rawId);
+if (!validId) {
+  Astro.response.status = 400;
+}
+
+const pool = await getDatabasePool();
+const reconciliationResult = validId
+  ? await pool
+      .request()
+      .input('reconciliationId', sql.BigInt, rawId)
+      .query(`
+        SELECT
+          reconciliation.ExcelReconciliationId,
+          reconciliation.AccountId,
+          reconciliation.OriginalFileName,
+          reconciliation.Status,
+          reconciliation.WorkbookSheetsJson,
+          reconciliation.ColumnMappingJson,
+          reconciliation.CreatedAtUtc,
+          account.Name AS AccountName
+        FROM dbo.ExcelReconciliations AS reconciliation
+        INNER JOIN dbo.Accounts AS account
+          ON account.AccountId = reconciliation.AccountId
+        WHERE reconciliation.ExcelReconciliationId = @reconciliationId;
+      `)
+  : { recordset: [] };
+const reconciliation = reconciliationResult.recordset[0];
+if (validId && !reconciliation) {
+  Astro.response.status = 404;
+}
+
+let sheets: ExcelWorksheetData[] = [];
+let selectedSheetIndex = 0;
+if (reconciliation?.WorkbookSheetsJson) {
+  sheets = JSON.parse(reconciliation.WorkbookSheetsJson);
+  const requestedSheet = Astro.url.searchParams.get('sheetIndex');
+  if (requestedSheet && /^\d{1,2}$/.test(requestedSheet)) {
+    const parsedSheet = Number(requestedSheet);
+    if (parsedSheet >= 0 && parsedSheet < sheets.length) {
+      selectedSheetIndex = parsedSheet;
+    }
+  }
+}
+const selectedSheet = sheets[selectedSheetIndex];
+
+const [rowsResult, candidateResult] = reconciliation
+  ? await Promise.all([
+      reconciliation.Status === 'MappingRequired'
+        ? Promise.resolve({ recordset: [] })
+        : pool
+            .request()
+            .input('reconciliationId', sql.BigInt, rawId)
+            .query(`
+              SELECT
+                ExcelReconciliationRowId,
+                RowNumber,
+                OriginalValuesJson,
+                CONVERT(char(10), TransactionDate, 23) AS TransactionDate,
+                Direction,
+                CONVERT(varchar(50), Amount) AS Amount,
+                Description,
+                Status,
+                MovementId
+              FROM dbo.ExcelReconciliationRows
+              WHERE ExcelReconciliationId = @reconciliationId
+              ORDER BY RowNumber;
+            `),
+      reconciliation.Status === 'PendingReview'
+        ? pool
+            .request()
+            .input('reconciliationId', sql.BigInt, rawId)
+            .query(`
+              SELECT
+                reconciliationRow.ExcelReconciliationRowId,
+                movement.MovementId AS CandidateMovementId,
+                CONVERT(char(10), movement.TransactionDate, 23) AS TransactionDate,
+                movement.Direction,
+                CONVERT(varchar(50), movement.Amount) AS Amount,
+                movement.Description,
+                CONVERT(bit, CASE
+                  WHEN LOWER(LTRIM(RTRIM(movement.Description))) =
+                    LOWER(LTRIM(RTRIM(reconciliationRow.Description)))
+                  THEN 1 ELSE 0
+                END) AS DescriptionMatches
+              FROM dbo.ExcelReconciliationRows AS reconciliationRow
+              INNER JOIN dbo.ExcelReconciliations AS reconciliation
+                ON reconciliation.ExcelReconciliationId =
+                  reconciliationRow.ExcelReconciliationId
+              INNER JOIN dbo.Movements AS movement
+                ON movement.AccountId = reconciliation.AccountId
+               AND movement.TransactionDate = reconciliationRow.TransactionDate
+               AND movement.Direction = reconciliationRow.Direction
+               AND movement.Amount = reconciliationRow.Amount
+              WHERE reconciliationRow.ExcelReconciliationId = @reconciliationId
+                AND reconciliationRow.Status = 'NeedsReview'
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM dbo.ExcelReconciliationRows AS usedMovement
+                  WHERE usedMovement.MovementId = movement.MovementId
+                )
+              ORDER BY reconciliationRow.RowNumber, movement.MovementId;
+            `)
+        : Promise.resolve({ recordset: [] })
+    ])
+  : [{ recordset: [] }, { recordset: [] }];
+
+const candidatesByRow = new Map<string, Array<Record<string, unknown>>>();
+for (const candidate of candidateResult.recordset) {
+  const key = String(candidate.ExcelReconciliationRowId);
+  const candidates = candidatesByRow.get(key) ?? [];
+  candidates.push(candidate);
+  candidatesByRow.set(key, candidates);
+}
+const rows = rowsResult.recordset.map((row) => ({
+  ...row,
+  OriginalValues: JSON.parse(row.OriginalValuesJson),
+  Candidates: candidatesByRow.get(String(row.ExcelReconciliationRowId)) ?? []
+}));
+const pendingCount = rows.filter((row) =>
+  ['NeedsReview', 'InvalidData'].includes(row.Status)
+).length;
+const successMessage =
+  Astro.url.searchParams.get('success') === 'confirmed'
+    ? 'Riconciliazione confermata; i movimenti bancari non sono stati modificati.'
+    : null;
+const columnLabel = (index: number, header: string) =>
+  `Colonna ${index + 1}${header ? ` · ${header}` : ''}`;
+---
+
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <link rel="stylesheet" href="/styles.css" />
+    <title>Riconciliazione Excel · Bilancio familiare</title>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>Riconciliazione Excel</h1>
+        <p>Confronta le righe del foglio con i movimenti bancari senza modificarli.</p>
+      </div>
+      <nav aria-label="Navigazione principale">
+        <a href="/">Movimenti</a>
+        <a href="/categories">Categorie</a>
+        <a href="/grandmas">Anticipi</a>
+        <a href="/imports">Importazioni</a>
+      </nav>
+    </header>
+
+    {successMessage && <p class="notice" role="status">{successMessage}</p>}
+
+    {!reconciliation ? (
+      <main><section class="panel"><p>Riconciliazione non trovata.</p></section></main>
+    ) : (
+      <main>
+        <section class="panel">
+          <h2>{reconciliation.OriginalFileName}</h2>
+          <p>
+            Conto: {reconciliation.AccountName}
+            {' · '}Stato: {reconciliation.Status === 'MappingRequired'
+              ? 'mappatura colonne richiesta'
+              : reconciliation.Status === 'PendingReview'
+                ? 'in attesa di revisione'
+                : 'confermata'}
+            {reconciliation.Status === 'PendingReview' &&
+              <> · {pendingCount} righe da decidere</>}
+          </p>
+        </section>
+
+        {reconciliation.Status === 'MappingRequired' && selectedSheet && (
+          <section class="panel">
+            <h2>Mappa le colonne</h2>
+            <p>
+              Il primo foglio contiene le intestazioni e le righe successive i dati.
+              Seleziona data, importo e descrizione; la colonna tipo è facoltativa
+              solo se gli importi hanno segno (positivo = entrata, negativo = uscita).
+            </p>
+            {sheets.length > 1 && (
+              <form method="get" class="movement-form">
+                <label>
+                  Foglio di lavoro
+                  <select name="sheetIndex">
+                    {sheets.map((sheet, index) => (
+                      <option value={index} selected={index === selectedSheetIndex}>
+                        {sheet.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button type="submit" class="secondary">Seleziona foglio</button>
+              </form>
+            )}
+            <p class="muted">
+              Foglio selezionato: <strong>{selectedSheet.name}</strong>
+              {' · '}{selectedSheet.rows.length} righe dati
+            </p>
+            <form
+              action={`/api/excel-reconciliations/${reconciliation.ExcelReconciliationId}`}
+              method="post"
+              class="movement-form"
+            >
+              <input type="hidden" name="action" value="map" />
+              <input type="hidden" name="sheetIndex" value={selectedSheetIndex} />
+              {[
+                { name: 'dateColumn', label: 'Data', required: true },
+                { name: 'directionColumn', label: 'Tipo (facoltativo)', required: false },
+                { name: 'amountColumn', label: 'Importo', required: true },
+                { name: 'descriptionColumn', label: 'Descrizione', required: true }
+              ].map((field) => (
+                <label>
+                  {field.label}
+                  <select name={field.name} required={field.required}>
+                    {!field.required && (
+                      <option value="">Importo con segno</option>
+                    )}
+                    {field.required && <option value="">Seleziona una colonna</option>}
+                    {selectedSheet.headers.map((header, index) => (
+                      <option value={index}>{columnLabel(index, header)}</option>
+                    ))}
+                  </select>
+                </label>
+              ))}
+              <p class="muted wide">
+                Saranno conservati solo i valori mappati. I fogli e i dati non
+                selezionati verranno eliminati dopo la mappatura.
+              </p>
+              <button type="submit">Esamina corrispondenze</button>
+            </form>
+          </section>
+        )}
+
+        {reconciliation.Status === 'PendingReview' && (
+          <section class="panel">
+            <h2>Righe da riconciliare</h2>
+            <p>
+              I candidati richiedono conto, data, tipo e importo identici.
+              Anche quando esiste un solo candidato, il collegamento va scelto
+              esplicitamente. Le righe senza corrispondenza non creano movimenti.
+            </p>
+            <form
+              action={`/api/excel-reconciliations/${reconciliation.ExcelReconciliationId}`}
+              method="post"
+              class="import-review-form"
+            >
+              <input type="hidden" name="action" value="confirm" />
+              <div class="import-table-wrap">
+                <table class="import-table">
+                  <thead>
+                    <tr>
+                      <th>Riga</th>
+                      <th>Data</th>
+                      <th>Tipo</th>
+                      <th>Importo</th>
+                      <th>Descrizione</th>
+                      <th>Movimento bancario</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((row) => (
+                      <tr class:duplicate={row.Candidates.length > 1}>
+                        <td>
+                          <input
+                            type="hidden"
+                            name="rowId"
+                            value={row.ExcelReconciliationRowId}
+                          />
+                          Riga {row.RowNumber}
+                          <details>
+                            <summary>Valori Excel</summary>
+                            <p>Data: {row.OriginalValues.date || '—'}</p>
+                            <p>Tipo: {row.OriginalValues.direction || '—'}</p>
+                            <p>Importo: {row.OriginalValues.amount || '—'}</p>
+                            <p>Descrizione: {row.OriginalValues.description || '—'}</p>
+                          </details>
+                        </td>
+                        <td>{row.TransactionDate ?? '—'}</td>
+                        <td>
+                          {row.Direction === 'Income'
+                            ? 'Entrata'
+                            : row.Direction === 'Expense'
+                              ? 'Uscita'
+                              : '—'}
+                        </td>
+                        <td>{row.Amount ?? '—'}</td>
+                        <td>{row.Description ?? '—'}</td>
+                        <td>
+                          {row.Status === 'InvalidData' ? (
+                            <>
+                              <p class="duplicate-warning">
+                                Dati insufficienti: la riga può essere esclusa.
+                              </p>
+                              <select
+                                name="decision"
+                                required
+                                aria-label={`Esito riga ${row.RowNumber}`}
+                              >
+                                <option value="">Seleziona</option>
+                                <option value="exclude">Escludi riga</option>
+                              </select>
+                            </>
+                          ) : (
+                            <>
+                              {row.Candidates.length > 1 && (
+                                <p class="duplicate-warning">
+                                  {row.Candidates.length} candidati: scegli quello corretto.
+                                </p>
+                              )}
+                              {row.Candidates.length === 0 && (
+                                <p class="muted">Nessuna corrispondenza precisa trovata.</p>
+                              )}
+                              <select
+                                name="decision"
+                                required
+                                aria-label={`Esito riga ${row.RowNumber}`}
+                              >
+                                <option value="">Seleziona</option>
+                                {row.Candidates.map((candidate) => (
+                                  <option value={`match:${candidate.CandidateMovementId}`}>
+                                    #{candidate.CandidateMovementId}
+                                    {' · '}{candidate.TransactionDate}
+                                    {' · '}{candidate.Amount}
+                                    {' · '}{candidate.DescriptionMatches
+                                      ? 'descrizione identica'
+                                      : candidate.Description}
+                                  </option>
+                                ))}
+                                <option value="none">Nessuna corrispondenza</option>
+                                <option value="exclude">Escludi riga</option>
+                              </select>
+                            </>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <button type="submit" disabled={rows.length === 0}>
+                Conferma riconciliazione
+              </button>
+            </form>
+          </section>
+        )}
+
+        {reconciliation.Status === 'Confirmed' && (
+          <section class="panel">
+            <h2>Esito della riconciliazione</h2>
+            <div class="import-table-wrap">
+              <table class="import-table">
+                <thead>
+                  <tr>
+                    <th>Riga</th>
+                    <th>Data</th>
+                    <th>Tipo</th>
+                    <th>Importo</th>
+                    <th>Descrizione</th>
+                    <th>Esito</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((row) => (
+                    <tr class:excluded={row.Status === 'Excluded'}>
+                      <td>Riga {row.RowNumber}</td>
+                      <td>{row.TransactionDate ?? '—'}</td>
+                      <td>
+                        {row.Direction === 'Income'
+                          ? 'Entrata'
+                          : row.Direction === 'Expense'
+                            ? 'Uscita'
+                            : '—'}
+                      </td>
+                      <td>{row.Amount ?? '—'}</td>
+                      <td>{row.Description ?? '—'}</td>
+                      <td>
+                        {row.Status === 'Matched'
+                          ? `Collegata al movimento #${row.MovementId}`
+                          : row.Status === 'NoMatch'
+                            ? 'Nessuna corrispondenza'
+                            : 'Esclusa'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
+      </main>
+    )}
+  </body>
+</html>

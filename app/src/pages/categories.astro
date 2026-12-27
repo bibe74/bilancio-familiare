@@ -1,0 +1,132 @@
+---
+import sql from 'mssql';
+import { getDatabasePool } from '../lib/db';
+
+const pool = await getDatabasePool();
+const result = await pool.request().query(`
+  SELECT CategoryId, Name, Direction, IsActive
+  FROM dbo.Categories
+  ORDER BY IsActive DESC, Direction, Name;
+`);
+const categories = result.recordset;
+const successMessage =
+  Astro.url.searchParams.get('success') === 'created'
+    ? 'Categoria creata.'
+    : Astro.url.searchParams.get('success') === 'renamed'
+      ? 'Categoria rinominata senza modificare le classificazioni storiche.'
+      : Astro.url.searchParams.get('success') === 'updated'
+        ? 'Stato della categoria aggiornato.'
+        : null;
+---
+
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <link rel="stylesheet" href="/styles.css" />
+    <title>Categorie · Bilancio familiare</title>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>Categorie</h1>
+        <p>Le categorie rinominate mantengono il nome storico sui movimenti già classificati.</p>
+      </div>
+      <nav aria-label="Navigazione principale">
+        <a href="/">Movimenti</a>
+        <a href="/categories">Categorie</a>
+        <a href="/grandmas">Anticipi</a>
+        <a href="/imports">Importazioni</a>
+      </nav>
+    </header>
+
+    {successMessage && <p class="notice" role="status">{successMessage}</p>}
+
+    <main>
+      <section class="panel">
+        <h2>Nuova categoria</h2>
+        <form action="/api/categories" method="post" class="category-form">
+          <input type="hidden" name="action" value="create" />
+          <label>
+            Nome
+            <input type="text" name="name" maxlength="100" required />
+          </label>
+          <label>
+            Tipo
+            <select name="direction" required>
+              <option value="Expense">Uscita</option>
+              <option value="Income">Entrata</option>
+            </select>
+          </label>
+          <button type="submit">Crea categoria</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <h2>Categorie registrate</h2>
+        {categories.length === 0 ? (
+          <p>Non ci sono ancora categorie.</p>
+        ) : (
+          <div class="category-list">
+            {categories.map((category) => (
+              <article class:list={{ category: true, inactive: !category.IsActive }}>
+                <div>
+                  <h3>{category.Name}</h3>
+                  <p>
+                    {category.Direction === 'Income' ? 'Entrata' : 'Uscita'}
+                    {' · '}{category.IsActive ? 'Attiva' : 'Archiviata'}
+                  </p>
+                </div>
+                {category.IsActive ? (
+                  <div class="category-actions">
+                    <form action="/api/categories" method="post" class="inline-form">
+                      <input type="hidden" name="action" value="rename" />
+                      <input
+                        type="hidden"
+                        name="categoryId"
+                        value={category.CategoryId}
+                      />
+                      <label>
+                        Nuovo nome
+                        <input
+                          type="text"
+                          name="name"
+                          maxlength="100"
+                          value={category.Name}
+                          required
+                        />
+                      </label>
+                      <button type="submit" class="secondary">
+                        Rinomina
+                      </button>
+                    </form>
+                    <form action="/api/categories" method="post">
+                      <input type="hidden" name="action" value="deactivate" />
+                      <input
+                        type="hidden"
+                        name="categoryId"
+                        value={category.CategoryId}
+                      />
+                      <button type="submit" class="danger">Archivia</button>
+                    </form>
+                  </div>
+                ) : (
+                  <form action="/api/categories" method="post">
+                    <input type="hidden" name="action" value="activate" />
+                    <input
+                      type="hidden"
+                      name="categoryId"
+                      value={category.CategoryId}
+                    />
+                    <button type="submit" class="secondary">Riattiva</button>
+                  </form>
+                )}
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+    </main>
+  </body>
+</html>

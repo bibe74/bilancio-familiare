@@ -1,0 +1,47 @@
+---
+const next = Astro.url.searchParams.get('next') ?? '/';
+const hasInvalidCredentials = Astro.url.searchParams.get('error') === 'invalid';
+---
+
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>Accedi · Bilancio familiare</title>
+  </head>
+  <body>
+    <main>
+      <h1>Bilancio familiare</h1>
+      <p>Accedi per consultare i dati del nucleo familiare.</p>
+      {hasInvalidCredentials && (
+        <p role="alert">Nome utente o password non validi.</p>
+      )}
+      <form action="/api/auth/login" method="post">
+        <input type="hidden" name="next" value={next} />
+        <label>
+          Nome utente
+          <input
+            name="username"
+            type="text"
+            autocomplete="username"
+            required
+            maxlength="128"
+          />
+        </label>
+        <label>
+          Password
+          <input
+            name="password"
+            type="password"
+            autocomplete="current-password"
+            required
+            maxlength="1024"
+          />
+        </label>
+        <button type="submit">Accedi</button>
+      </form>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,475 @@
+---
+import sql from 'mssql';
+import { getDatabasePool } from '../lib/db';
+
+const pool = await getDatabasePool();
+const [grandmothersResult, balancesResult, expenseMovementsResult, incomeMovementsResult, advancesResult, refundsResult, refundAllocationsResult] =
+  await Promise.all([
+    pool.request().query(`
+      SELECT GrandmotherId, Name
+      FROM dbo.Grandmothers
+      WHERE IsActive = 1
+      ORDER BY GrandmotherId;
+    `),
+    pool.request().query(`
+      SELECT
+        grandmother.GrandmotherId,
+        grandmother.Name,
+        COALESCE(SUM(balance.AdvanceAmount), 0) AS AdvancedAmount,
+        COALESCE(SUM(balance.ReimbursedAmount), 0) AS ReimbursedAmount,
+        COALESCE(SUM(balance.RemainingAmount), 0) AS RemainingAmount
+      FROM dbo.Grandmothers AS grandmother
+      LEFT JOIN dbo.v_GrandmaAdvanceBalances AS balance
+        ON balance.GrandmotherId = grandmother.GrandmotherId
+      WHERE grandmother.IsActive = 1
+      GROUP BY grandmother.GrandmotherId, grandmother.Name
+      ORDER BY grandmother.GrandmotherId;
+    `),
+    pool.request().query(`
+      SELECT
+        movement.MovementId,
+        CONVERT(char(10), movement.TransactionDate, 23) AS TransactionDate,
+        movement.Description,
+        movement.Amount,
+        movement.Amount - COALESCE(advances.AdvancedAmount, 0) AS AvailableAmount,
+        account.Name AS AccountName
+      FROM dbo.Movements AS movement
+      INNER JOIN dbo.Accounts AS account
+        ON account.AccountId = movement.AccountId
+      LEFT JOIN (
+        SELECT MovementId, SUM(Amount) AS AdvancedAmount
+        FROM dbo.GrandmaAdvances
+        GROUP BY MovementId
+      ) AS advances
+        ON advances.MovementId = movement.MovementId
+      WHERE movement.Direction = 'Expense'
+        AND NOT EXISTS (
+          SELECT 1
+          FROM dbo.InternalTransfers AS transfer
+          WHERE transfer.ExpenseMovementId = movement.MovementId
+             OR transfer.IncomeMovementId = movement.MovementId
+        )
+        AND movement.Amount > COALESCE(advances.AdvancedAmount, 0)
+      ORDER BY movement.TransactionDate DESC, movement.MovementId DESC;
+    `),
+    pool.request().query(`
+      SELECT
+        movement.MovementId,
+        CONVERT(char(10), movement.TransactionDate, 23) AS TransactionDate,
+        movement.Description,
+        movement.Amount,
+        account.Name AS AccountName
+      FROM dbo.Movements AS movement
+      INNER JOIN dbo.Accounts AS account
+        ON account.AccountId = movement.AccountId
+      WHERE movement.Direction = 'Income'
+        AND NOT EXISTS (
+          SELECT 1
+          FROM dbo.InternalTransfers AS transfer
+          WHERE transfer.ExpenseMovementId = movement.MovementId
+             OR transfer.IncomeMovementId = movement.MovementId
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM dbo.GrandmaRefunds AS refund
+          WHERE refund.MovementId = movement.MovementId
+        )
+      ORDER BY movement.TransactionDate DESC, movement.MovementId DESC;
+    `),
+    pool.request().query(`
+      SELECT
+        balance.AdvanceId,
+        balance.GrandmotherId,
+        balance.GrandmotherName,
+        balance.AdvanceAmount,
+        balance.ReimbursedAmount,
+        balance.RemainingAmount,
+        movement.TransactionDate,
+        movement.Description,
+        account.Name AS AccountName
+      FROM dbo.v_GrandmaAdvanceBalances AS balance
+      INNER JOIN dbo.Movements AS movement
+        ON movement.MovementId = balance.MovementId
+      INNER JOIN dbo.Accounts AS account
+        ON account.AccountId = movement.AccountId
+      ORDER BY balance.RemainingAmount DESC, movement.TransactionDate;
+    `),
+    pool.request().query(`
+      SELECT
+        status.RefundId,
+        status.MovementId,
+        status.GrandmotherName,
+        status.RefundAmount,
+        status.AllocatedAmount,
+        status.RemainingAmount,
+        movement.TransactionDate,
+        movement.Description,
+        account.Name AS AccountName
+      FROM dbo.v_GrandmaRefundAllocationStatus AS status
+      INNER JOIN dbo.Movements AS movement
+        ON movement.MovementId = status.MovementId
+      INNER JOIN dbo.Accounts AS account
+        ON account.AccountId = movement.AccountId
+      ORDER BY movement.TransactionDate DESC, status.RefundId DESC;
+    `),
+    pool.request().query(`
+      SELECT
+        allocation.RefundId,
+        allocation.Amount,
+        advance.GrandmotherId,
+        advanceMovement.Description AS AdvanceDescription
+      FROM dbo.GrandmaRefundAllocations AS allocation
+      INNER JOIN dbo.GrandmaAdvances AS advance
+        ON advance.AdvanceId = allocation.AdvanceId
+      INNER JOIN dbo.Movements AS advanceMovement
+        ON advanceMovement.MovementId = advance.MovementId
+      ORDER BY allocation.RefundAllocationId;
+    `)
+  ]);
+
+const grandmothers = grandmothersResult.recordset;
+const balances = balancesResult.recordset;
+const expenseMovements = expenseMovementsResult.recordset;
+const incomeMovements = incomeMovementsResult.recordset;
+const advances = advancesResult.recordset;
+const openAdvances = advances.filter(
+  (advance) => Number(advance.RemainingAmount) > 0
+);
+const refunds = refundsResult.recordset;
+const refundAllocationsByRefund = new Map();
+for (const allocation of refundAllocationsResult.recordset) {
+  const current = refundAllocationsByRefund.get(allocation.RefundId) ?? [];
+  current.push(allocation);
+  refundAllocationsByRefund.set(allocation.RefundId, current);
+}
+
+const currency = new Intl.NumberFormat('it-IT', {
+  style: 'currency',
+  currency: 'EUR'
+});
+const successMessage =
+  Astro.url.searchParams.get('success') === 'advance-created'
+    ? 'Anticipo registrato.'
+    : Astro.url.searchParams.get('success') === 'refund-created'
+      ? 'Rimborso collegato agli anticipi.'
+      : null;
+---
+
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <link rel="stylesheet" href="/styles.css" />
+    <title>Anticipi e rimborsi · Bilancio familiare</title>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>Anticipi e rimborsi</h1>
+        <p>Residui separati per ciascuna nonna.</p>
+      </div>
+      <nav aria-label="Navigazione principale">
+        <a href="/">Movimenti</a>
+        <a href="/categories">Categorie</a>
+        <a href="/grandmas">Anticipi</a>
+        <a href="/imports">Importazioni</a>
+      </nav>
+    </header>
+
+    {successMessage && <p class="notice" role="status">{successMessage}</p>}
+
+    <main>
+      <section class="panel">
+        <h2>Situazione per nonna</h2>
+        <div class="balance-list">
+          {balances.map((balance) => (
+            <article class="balance">
+              <h3>{balance.Name}</h3>
+              <p>
+                Anticipato: {currency.format(Number(balance.AdvancedAmount))}
+                {' · '}Rimborsato: {currency.format(Number(balance.ReimbursedAmount))}
+              </p>
+              <strong>Da recuperare: {currency.format(Number(balance.RemainingAmount))}</strong>
+            </article>
+          ))}
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Registra una spesa anticipata</h2>
+        {expenseMovements.length === 0 ? (
+          <p>Non ci sono uscite disponibili da attribuire a un anticipo.</p>
+        ) : (
+          <form action="/api/grandma-advances" method="post" class="category-form">
+            <label>
+              Movimento di spesa
+              <select name="movementId" required>
+                <option value="">Seleziona un'uscita</option>
+                {expenseMovements.map((movement) => (
+                  <option value={movement.MovementId}>
+                    {movement.TransactionDate} · {movement.Description}
+                    {' · '}{movement.AccountName}
+                    {' · residuo '}{currency.format(Number(movement.AvailableAmount))}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Nonna
+              <select name="grandmotherId" required>
+                <option value="">Seleziona</option>
+                {grandmothers.map((grandmother) => (
+                  <option value={grandmother.GrandmotherId}>{grandmother.Name}</option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Importo anticipato
+              <input
+                type="number"
+                name="amount"
+                min="0.01"
+                step="0.01"
+                inputmode="decimal"
+                required
+              />
+            </label>
+            <button type="submit">Registra anticipo</button>
+          </form>
+        )}
+      </section>
+
+      <section class="panel">
+        <h2>Collega un rimborso</h2>
+        {incomeMovements.length === 0 || openAdvances.length === 0 ? (
+          <p>
+            Servono un accredito non collegato e almeno un anticipo con residuo.
+          </p>
+        ) : (
+          <form
+            action="/api/grandma-refunds"
+            method="post"
+            class="allocation-form"
+            data-refund-form
+          >
+            <div class="refund-header">
+              <label>
+                Bonifico ricevuto
+                <select name="movementId" required>
+                  <option value="">Seleziona un accredito</option>
+                  {incomeMovements.map((movement) => (
+                    <option value={movement.MovementId}>
+                      {movement.TransactionDate} · {movement.Description}
+                      {' · '}{movement.AccountName}
+                      {' · '}{currency.format(Number(movement.Amount))}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Nonna
+                <select name="grandmotherId" required data-grandmother-select>
+                  <option value="">Seleziona</option>
+                  {grandmothers.map((grandmother) => (
+                    <option value={grandmother.GrandmotherId}>
+                      {grandmother.Name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <p>
+              Distribuisci l'intero importo del bonifico tra uno o più anticipi
+              della stessa nonna; ogni quota può rimborsare solo il residuo.
+            </p>
+            <div data-refund-rows>
+              <div class="allocation-row">
+                <label>
+                  Anticipo
+                  <select name="advanceId" required>
+                    <option value="">Seleziona un anticipo</option>
+                    {openAdvances.map((advance) => (
+                      <option
+                        value={advance.AdvanceId}
+                        data-grandmother-id={advance.GrandmotherId}
+                      >
+                        {advance.GrandmotherName} · {advance.TransactionDate}
+                        {' · '}{advance.Description}
+                        {' · residuo '}{currency.format(Number(advance.RemainingAmount))}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Quota rimborsata
+                  <input
+                    type="number"
+                    name="amount"
+                    min="0.01"
+                    step="0.01"
+                    inputmode="decimal"
+                    required
+                  />
+                </label>
+                <button type="button" class="secondary" data-clear-refund-allocation>
+                  Rimuovi quota
+                </button>
+              </div>
+            </div>
+            <template>
+              <div class="allocation-row">
+                <label>
+                  Anticipo
+                  <select name="advanceId">
+                    <option value="">Seleziona un anticipo</option>
+                    {openAdvances.map((advance) => (
+                      <option
+                        value={advance.AdvanceId}
+                        data-grandmother-id={advance.GrandmotherId}
+                      >
+                        {advance.GrandmotherName} · {advance.TransactionDate}
+                        {' · '}{advance.Description}
+                        {' · residuo '}{currency.format(Number(advance.RemainingAmount))}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Quota rimborsata
+                  <input
+                    type="number"
+                    name="amount"
+                    min="0.01"
+                    step="0.01"
+                    inputmode="decimal"
+                  />
+                </label>
+                <button type="button" class="secondary" data-clear-refund-allocation>
+                  Rimuovi quota
+                </button>
+              </div>
+            </template>
+            <div class="form-actions">
+              <button type="button" class="secondary" data-add-refund-allocation>
+                Aggiungi anticipo
+              </button>
+              <button type="submit">Registra rimborso</button>
+            </div>
+          </form>
+        )}
+      </section>
+
+      <section class="panel">
+        <h2>Anticipi registrati</h2>
+        {advances.length === 0 ? (
+          <p>Non ci sono anticipi da recuperare.</p>
+        ) : (
+          <div class="balance-list">
+            {advances.map((advance) => (
+              <article class="balance">
+                <h3>{advance.GrandmotherName}</h3>
+                <p>
+                  {advance.TransactionDate.toISOString().slice(0, 10)}
+                  {' · '}{advance.Description}{' · '}{advance.AccountName}
+                </p>
+                <p>
+                  Anticipato {currency.format(Number(advance.AdvanceAmount))}
+                  {' · '}Rimborsato {currency.format(Number(advance.ReimbursedAmount))}
+                </p>
+                <strong>Residuo {currency.format(Number(advance.RemainingAmount))}</strong>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section class="panel">
+        <h2>Rimborsi registrati</h2>
+        {refunds.length === 0 ? (
+          <p>Non ci sono rimborsi registrati.</p>
+        ) : (
+          <div class="balance-list">
+            {refunds.map((refund) => (
+              <article class="balance">
+                <h3>{refund.GrandmotherName}</h3>
+                <p>
+                  {refund.TransactionDate.toISOString().slice(0, 10)}
+                  {' · '}{refund.Description}{' · '}{refund.AccountName}
+                </p>
+                <p>
+                  Bonifico {currency.format(Number(refund.RefundAmount))}
+                  {' · '}Allocato {currency.format(Number(refund.AllocatedAmount))}
+                  {' · '}Residuo {currency.format(Number(refund.RemainingAmount))}
+                </p>
+                <ul>
+                  {(refundAllocationsByRefund.get(refund.RefundId) ?? []).map(
+                    (allocation) => (
+                      <li>
+                        {currency.format(Number(allocation.Amount))}
+                        {' → '}{allocation.AdvanceDescription}
+                      </li>
+                    )
+                  )}
+                </ul>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+    </main>
+
+    <script>
+      const refundForm = document.querySelector<HTMLFormElement>('[data-refund-form]');
+      const filterAdvanceOptions = () => {
+        const grandmotherId = refundForm
+          ?.querySelector<HTMLSelectElement>('[data-grandmother-select]')
+          ?.value;
+        refundForm
+          ?.querySelectorAll<HTMLSelectElement>('select[name=advanceId]')
+          .forEach((select) => {
+            select.querySelectorAll<HTMLOptionElement>('option[data-grandmother-id]').forEach((option) => {
+              const isOtherGrandmother =
+                grandmotherId !== '' &&
+                option.dataset.grandmotherId !== grandmotherId;
+              option.hidden = isOtherGrandmother;
+              option.disabled = isOtherGrandmother;
+              if (isOtherGrandmother && option.selected) {
+                select.value = '';
+              }
+            });
+          });
+      };
+
+      refundForm
+        ?.querySelector('[data-grandmother-select]')
+        ?.addEventListener('change', filterAdvanceOptions);
+      filterAdvanceOptions();
+
+      refundForm
+        ?.querySelector('[data-add-refund-allocation]')
+        ?.addEventListener('click', () => {
+          const template = refundForm.querySelector('template');
+          const rows = refundForm.querySelector('[data-refund-rows]');
+          if (template && rows) {
+            rows.append(template.content.cloneNode(true));
+            filterAdvanceOptions();
+          }
+        });
+
+      refundForm?.addEventListener('click', (event) => {
+        const target = event.target;
+        if (!(target instanceof HTMLButtonElement) || !target.matches('[data-clear-refund-allocation]')) {
+          return;
+        }
+        const row = target.closest('.allocation-row');
+        row?.querySelectorAll<HTMLSelectElement>('select').forEach((select) => {
+          select.value = '';
+        });
+        row?.querySelectorAll<HTMLInputElement>('input').forEach((input) => {
+          input.value = '';
+        });
+      });
+    </script>
+  </body>
+</html>

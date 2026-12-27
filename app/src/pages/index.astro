@@ -1,0 +1,578 @@
+---
+import sql from 'mssql';
+import { getDatabasePool } from '../lib/db';
+
+const username = Astro.locals.user?.username ?? '';
+const pool = await getDatabasePool();
+const [
+  cashFlowResult,
+  grandmaBalanceResult,
+  accountsResult,
+  categoriesResult,
+  membersResult,
+  scopesResult,
+  movementsResult,
+  allocationsResult,
+  transfersResult
+] =
+  await Promise.all([
+    pool.request().query(`
+      WITH CashFlow AS (
+        SELECT
+          COALESCE(SUM(CASE
+            WHEN movement.Direction = 'Income'
+              AND refund.MovementId IS NULL
+            THEN movement.Amount
+            ELSE CONVERT(decimal(19, 2), 0)
+          END), 0) AS OrdinaryIncome,
+          COALESCE(SUM(CASE
+            WHEN movement.Direction = 'Expense' THEN movement.Amount
+            ELSE CONVERT(decimal(19, 2), 0)
+          END), 0) AS Expenses,
+          COALESCE(SUM(CASE
+            WHEN refund.MovementId IS NOT NULL THEN movement.Amount
+            ELSE CONVERT(decimal(19, 2), 0)
+          END), 0) AS GrandmaReimbursements
+        FROM dbo.v_BudgetMovements AS movement
+        LEFT JOIN dbo.GrandmaRefunds AS refund
+          ON refund.MovementId = movement.MovementId
+      )
+      SELECT
+        OrdinaryIncome,
+        Expenses,
+        GrandmaReimbursements,
+        OrdinaryIncome - Expenses + GrandmaReimbursements AS NetBalance
+      FROM CashFlow;
+    `),
+    pool.request().query(`
+      SELECT COALESCE(SUM(RemainingAmount), 0) AS OutstandingGrandmaAdvances
+      FROM dbo.v_GrandmaAdvanceBalances;
+    `),
+    pool.request().query(`
+      SELECT AccountId, Name, CurrencyCode
+      FROM dbo.Accounts
+      WHERE IsActive = 1
+      ORDER BY Name;
+    `),
+    pool.request().query(`
+      SELECT CategoryId, Name, Direction, IsActive
+      FROM dbo.Categories
+      ORDER BY Direction, IsActive DESC, Name;
+    `),
+    pool.request().query(`
+      SELECT MemberId, Name
+      FROM dbo.Members
+      ORDER BY Name;
+    `),
+    pool.request().query(`
+      SELECT ScopeId, Name
+      FROM dbo.FinanceScopes
+      WHERE IsActive = 1
+      ORDER BY Name;
+    `),
+    pool.request().query(`
+      WITH RecentMovements AS (
+        SELECT TOP (100) MovementId
+        FROM dbo.Movements
+        ORDER BY TransactionDate DESC, MovementId DESC
+      )
+      SELECT
+        movement.MovementId,
+        movement.AccountId,
+        movement.TransactionDate,
+        movement.Direction,
+        movement.Amount,
+        movement.Description,
+        account.Name AS AccountName,
+        account.CurrencyCode,
+        status.AllocatedAmount,
+        status.RemainingAmount,
+        status.IsFullyAllocated
+      FROM RecentMovements AS recent
+      INNER JOIN dbo.Movements AS movement
+        ON movement.MovementId = recent.MovementId
+      INNER JOIN dbo.Accounts AS account
+        ON account.AccountId = movement.AccountId
+      INNER JOIN dbo.v_MovementAllocationStatus AS status
+        ON status.MovementId = movement.MovementId
+      ORDER BY movement.TransactionDate DESC, movement.MovementId DESC;
+    `),
+    pool.request().query(`
+      WITH RecentMovements AS (
+        SELECT TOP (100) MovementId
+        FROM dbo.Movements
+        ORDER BY TransactionDate DESC, MovementId DESC
+      )
+      SELECT
+        allocation.MovementId,
+        allocation.CategoryId,
+        category.Name AS CategoryName,
+        category.IsActive AS CategoryIsActive,
+        allocation.MemberId,
+        member.Name AS MemberName,
+        allocation.ScopeId,
+        scope.Name AS ScopeName,
+        allocation.Amount
+      FROM RecentMovements AS recent
+      INNER JOIN dbo.MovementAllocations AS allocation
+        ON allocation.MovementId = recent.MovementId
+      INNER JOIN dbo.Categories AS category
+        ON category.CategoryId = allocation.CategoryId
+      LEFT JOIN dbo.Members AS member
+        ON member.MemberId = allocation.MemberId
+      INNER JOIN dbo.FinanceScopes AS scope
+        ON scope.ScopeId = allocation.ScopeId
+      ORDER BY allocation.AllocationId;
+    `),
+    pool.request().query(`
+      SELECT
+        transfer.TransferId,
+        expense.MovementId AS ExpenseMovementId,
+        expense.Description AS ExpenseDescription,
+        expenseAccount.Name AS ExpenseAccountName,
+        income.MovementId AS IncomeMovementId,
+        income.Description AS IncomeDescription,
+        incomeAccount.Name AS IncomeAccountName
+      FROM dbo.InternalTransfers AS transfer
+      INNER JOIN dbo.Movements AS expense
+        ON expense.MovementId = transfer.ExpenseMovementId
+      INNER JOIN dbo.Accounts AS expenseAccount
+        ON expenseAccount.AccountId = expense.AccountId
+      INNER JOIN dbo.Movements AS income
+        ON income.MovementId = transfer.IncomeMovementId
+      INNER JOIN dbo.Accounts AS incomeAccount
+        ON incomeAccount.AccountId = income.AccountId;
+    `)
+  ]);
+
+const accounts = accountsResult.recordset;
+const cashFlow = cashFlowResult.recordset[0];
+const outstandingGrandmaAdvances =
+  grandmaBalanceResult.recordset[0].OutstandingGrandmaAdvances;
+const categories = categoriesResult.recordset;
+const members = membersResult.recordset;
+const scopes = scopesResult.recordset;
+const movements = movementsResult.recordset;
+const transfersByMovement = new Map();
+for (const transfer of transfersResult.recordset) {
+  transfersByMovement.set(transfer.ExpenseMovementId, {
+    transferId: transfer.TransferId,
+    counterpartId: transfer.IncomeMovementId,
+    counterpartLabel: `${transfer.IncomeDescription} · ${transfer.IncomeAccountName}`
+  });
+  transfersByMovement.set(transfer.IncomeMovementId, {
+    transferId: transfer.TransferId,
+    counterpartId: transfer.ExpenseMovementId,
+    counterpartLabel: `${transfer.ExpenseDescription} · ${transfer.ExpenseAccountName}`
+  });
+}
+const allocationsByMovement = new Map<
+  number,
+  typeof allocationsResult.recordset
+>();
+for (const allocation of allocationsResult.recordset) {
+  const existing = allocationsByMovement.get(allocation.MovementId) ?? [];
+  existing.push(allocation);
+  allocationsByMovement.set(allocation.MovementId, existing);
+}
+
+const currency = new Intl.NumberFormat('it-IT', {
+  style: 'currency',
+  currency: 'EUR'
+});
+const dateFormatter = new Intl.DateTimeFormat('it-IT', {
+  dateStyle: 'medium',
+  timeZone: 'UTC'
+});
+const successMessage =
+  Astro.url.searchParams.get('success') === 'movement-created'
+    ? 'Movimento registrato.'
+    : Astro.url.searchParams.get('success') === 'allocations-saved'
+      ? 'Ripartizione salvata.'
+      : Astro.url.searchParams.get('success') === 'transfer-updated'
+        ? 'Giroconto aggiornato.'
+      : null;
+---
+
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <link rel="stylesheet" href="/styles.css" />
+    <title>Bilancio familiare</title>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>Bilancio familiare</h1>
+        <p>Accesso eseguito come {username}.</p>
+      </div>
+      <nav aria-label="Navigazione principale">
+        <a href="/">Movimenti</a>
+        <a href="/categories">Categorie</a>
+        <a href="/grandmas">Anticipi</a>
+        <a href="/imports">Importazioni</a>
+        <form action="/api/auth/logout" method="post">
+          <button type="submit" class="secondary">Esci</button>
+        </form>
+      </nav>
+    </header>
+
+    {successMessage && <p class="notice" role="status">{successMessage}</p>}
+
+    <main>
+      <section class="panel">
+        <h2>Totali complessivi</h2>
+        <dl class="totals-grid">
+          <div>
+            <dt>Entrate ordinarie</dt>
+            <dd>{currency.format(Number(cashFlow.OrdinaryIncome))}</dd>
+          </div>
+          <div>
+            <dt>Uscite</dt>
+            <dd>{currency.format(Number(cashFlow.Expenses))}</dd>
+          </div>
+          <div>
+            <dt>Rimborsi delle nonne</dt>
+            <dd>{currency.format(Number(cashFlow.GrandmaReimbursements))}</dd>
+          </div>
+          <div>
+            <dt>Saldo di cassa</dt>
+            <dd>{currency.format(Number(cashFlow.NetBalance))}</dd>
+          </div>
+          <div>
+            <dt>Anticipi da recuperare</dt>
+            <dd>{currency.format(Number(outstandingGrandmaAdvances))}</dd>
+          </div>
+        </dl>
+        <p class="muted">
+          I giroconti non rientrano nei totali; i rimborsi delle nonne sono
+          mostrati separatamente dalle entrate ordinarie.
+        </p>
+      </section>
+
+      <section class="panel">
+        <h2>Registra un movimento</h2>
+        <form action="/api/movements" method="post" class="movement-form">
+          <label>
+            Conto
+            <select name="accountId" required>
+              <option value="">Seleziona un conto</option>
+              {accounts.map((account) => (
+                <option value={account.AccountId}>{account.Name}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Data
+            <input
+              type="date"
+              name="transactionDate"
+              value={new Date().toISOString().slice(0, 10)}
+              required
+            />
+          </label>
+          <label>
+            Tipo
+            <select name="direction" required>
+              <option value="Expense">Uscita</option>
+              <option value="Income">Entrata</option>
+            </select>
+          </label>
+          <label>
+            Importo
+            <input
+              type="number"
+              name="amount"
+              min="0.01"
+              step="0.01"
+              inputmode="decimal"
+              required
+            />
+          </label>
+          <label class="wide">
+            Descrizione
+            <input type="text" name="description" maxlength="500" required />
+          </label>
+          <button type="submit">Registra</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <h2>Movimenti recenti</h2>
+        {movements.length === 0 ? (
+          <p>Non ci sono ancora movimenti registrati.</p>
+        ) : (
+          <div class="movement-list">
+            {movements.map((movement) => {
+              const movementAllocations =
+                allocationsByMovement.get(movement.MovementId) ?? [];
+              const usedCategoryIds = new Set(
+                movementAllocations.map((allocation) => allocation.CategoryId)
+              );
+              const availableCategories = categories.filter(
+                (category) =>
+                  category.Direction === movement.Direction &&
+                  (category.IsActive || usedCategoryIds.has(category.CategoryId))
+              );
+              const allocationRows = [
+                ...movementAllocations,
+                undefined,
+                undefined
+              ];
+              const directionLabel =
+                movement.Direction === 'Income' ? 'Entrata' : 'Uscita';
+              const transfer = transfersByMovement.get(movement.MovementId);
+              const transferCandidates = movements.filter(
+                (candidate) =>
+                  candidate.MovementId !== movement.MovementId &&
+                  candidate.Direction !== movement.Direction &&
+                  candidate.AccountId !== movement.AccountId &&
+                  candidate.CurrencyCode === movement.CurrencyCode &&
+                  !transfersByMovement.has(candidate.MovementId)
+              );
+              const statusLabel = movement.IsFullyAllocated
+                ? 'Ripartizione completa'
+                : `Differenza da ripartire: ${currency.format(Number(movement.RemainingAmount))}`;
+              const date = new Date(movement.TransactionDate);
+
+              return (
+                <article class="movement">
+                  <div class="movement-heading">
+                    <div>
+                      <h3>{movement.Description}</h3>
+                      <p>
+                        <time datetime={date.toISOString().slice(0, 10)}>
+                          {dateFormatter.format(date)}
+                        </time>
+                        {' · '}{movement.AccountName}{' · '}{directionLabel}
+                      </p>
+                    </div>
+                    <strong>{currency.format(Number(movement.Amount))}</strong>
+                  </div>
+
+                  <p class:list={{ status: true, complete: movement.IsFullyAllocated }}>
+                    {statusLabel}
+                  </p>
+
+                  {transfer ? (
+                    <div class="transfer-status">
+                      <p>
+                        Giroconto collegato a {transfer.counterpartLabel}; escluso dai totali.
+                      </p>
+                      <form action="/api/transfers" method="post">
+                        <input type="hidden" name="action" value="unlink" />
+                        <input
+                          type="hidden"
+                          name="movementId"
+                          value={movement.MovementId}
+                        />
+                        <button type="submit" class="secondary">
+                          Scollega giroconto
+                        </button>
+                      </form>
+                    </div>
+                  ) : transferCandidates.length > 0 ? (
+                    <form action="/api/transfers" method="post" class="transfer-form">
+                      <input type="hidden" name="action" value="link" />
+                      <input
+                        type="hidden"
+                        name="movementId"
+                        value={movement.MovementId}
+                      />
+                      <label>
+                        Collega come giroconto
+                        <select name="counterpartId" required>
+                          <option value="">Seleziona l'altro movimento</option>
+                          {transferCandidates.map((candidate) => (
+                            <option value={candidate.MovementId}>
+                              {candidate.Description} · {candidate.AccountName} ·
+                              {' '}{currency.format(Number(candidate.Amount))}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <button type="submit" class="secondary">Collega</button>
+                    </form>
+                  ) : (
+                    <p class="muted">Nessun movimento compatibile da collegare.</p>
+                  )}
+
+                  {movementAllocations.length > 0 && (
+                    <ul class="allocation-summary">
+                      {movementAllocations.map((allocation) => (
+                        <li>
+                          {currency.format(Number(allocation.Amount))} · {allocation.CategoryName}
+                          {!allocation.CategoryIsActive && ' (archiviata)'}
+                          {' · '}{allocation.ScopeName}
+                          {allocation.MemberName && ` · ${allocation.MemberName}`}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  <details>
+                    <summary>Modifica ripartizione</summary>
+                    <form
+                      action={`/api/movements/${movement.MovementId}/allocations`}
+                      method="post"
+                      class="allocation-form"
+                    >
+                      <div data-allocation-rows>
+                        {allocationRows.map((allocation) => (
+                          <div class="allocation-row">
+                            <label>
+                              Categoria
+                              <select name="categoryId">
+                                <option value="">Non assegnata</option>
+                                {availableCategories.map((category) => (
+                                  <option
+                                    value={category.CategoryId}
+                                    selected={
+                                      allocation?.CategoryId === category.CategoryId
+                                    }
+                                  >
+                                    {category.Name}
+                                    {!category.IsActive && ' (archiviata)'}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <label>
+                              Persona
+                              <select name="memberId">
+                                <option value="">Ambito condiviso</option>
+                                {members.map((member) => (
+                                  <option
+                                    value={member.MemberId}
+                                    selected={allocation?.MemberId === member.MemberId}
+                                  >
+                                    {member.Name}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <label>
+                              Ambito
+                              <select name="scopeId">
+                                <option value="">Seleziona</option>
+                                {scopes.map((scope) => (
+                                  <option
+                                    value={scope.ScopeId}
+                                    selected={allocation?.ScopeId === scope.ScopeId}
+                                  >
+                                    {scope.Name}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <label>
+                              Quota
+                              <input
+                                type="number"
+                                name="amount"
+                                min="0.01"
+                                step="0.01"
+                                inputmode="decimal"
+                                value={allocation?.Amount ?? ''}
+                              />
+                            </label>
+                            <button type="button" class="secondary" data-clear-allocation>
+                              Rimuovi quota
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                      <template>
+                        <div class="allocation-row">
+                          <label>
+                            Categoria
+                            <select name="categoryId">
+                              <option value="">Non assegnata</option>
+                              {availableCategories.map((category) => (
+                                <option value={category.CategoryId}>
+                                  {category.Name}
+                                  {!category.IsActive && ' (archiviata)'}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label>
+                            Persona
+                            <select name="memberId">
+                              <option value="">Ambito condiviso</option>
+                              {members.map((member) => (
+                                <option value={member.MemberId}>{member.Name}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <label>
+                            Ambito
+                            <select name="scopeId">
+                              <option value="">Seleziona</option>
+                              {scopes.map((scope) => (
+                                <option value={scope.ScopeId}>{scope.Name}</option>
+                              ))}
+                            </select>
+                          </label>
+                          <label>
+                            Quota
+                            <input
+                              type="number"
+                              name="amount"
+                              min="0.01"
+                              step="0.01"
+                              inputmode="decimal"
+                            />
+                          </label>
+                          <button type="button" class="secondary" data-clear-allocation>
+                            Rimuovi quota
+                          </button>
+                        </div>
+                      </template>
+                      <div class="form-actions">
+                        <button type="button" class="secondary" data-add-allocation>
+                          Aggiungi quota
+                        </button>
+                        <button type="submit">Salva ripartizione</button>
+                      </div>
+                    </form>
+                  </details>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    </main>
+
+    <script>
+      document.querySelectorAll<HTMLButtonElement>('[data-add-allocation]').forEach((button) => {
+        button.addEventListener('click', () => {
+          const form = button.closest('form');
+          const template = form?.querySelector('template');
+          const rows = form?.querySelector('[data-allocation-rows]');
+          if (template && rows) {
+            rows.append(template.content.cloneNode(true));
+          }
+        });
+      });
+
+      document.addEventListener('click', (event) => {
+        const target = event.target;
+        if (!(target instanceof HTMLButtonElement) || !target.matches('[data-clear-allocation]')) {
+          return;
+        }
+
+        const row = target.closest('.allocation-row');
+        row?.querySelectorAll<HTMLSelectElement>('select').forEach((select) => {
+          select.value = '';
+        });
+        row?.querySelectorAll<HTMLInputElement>('input').forEach((input) => {
+          input.value = '';
+        });
+      });
+    </script>
+  </body>
+</html>

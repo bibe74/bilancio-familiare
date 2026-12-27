@@ -1,0 +1,302 @@
+---
+import sql from 'mssql';
+import { getDatabasePool } from '../lib/db';
+
+const pool = await getDatabasePool();
+const duplicateId = Astro.url.searchParams.get('duplicate') ?? '';
+const validDuplicateId = /^\d{1,19}$/.test(duplicateId);
+const [
+  accountsResult,
+  importsResult,
+  duplicateResult,
+  excelAccountsResult,
+  reconciliationsResult
+] = await Promise.all([
+  pool.request().query(`
+    SELECT AccountId, Name, BankName
+    FROM dbo.Accounts
+    WHERE IsActive = 1 AND CurrencyCode = 'EUR'
+      AND BankName IN (N'ING Direct', N'Fineco')
+    ORDER BY Name;
+  `),
+  pool.request().query(`
+    SELECT TOP (30)
+      statementImport.StatementImportId,
+      statementImport.OriginalFileName,
+      statementImport.BankName,
+      statementImport.Status,
+      statementImport.PageCount,
+      statementImport.CreatedAtUtc,
+      COUNT(importRow.StatementImportRowId) AS MovementCount,
+      SUM(CASE WHEN importRow.Status = 'Imported' THEN 1 ELSE 0 END) AS ImportedCount,
+      SUM(CASE WHEN importRow.Status = 'Excluded' THEN 1 ELSE 0 END) AS ExcludedCount
+    FROM dbo.StatementImports AS statementImport
+    LEFT JOIN dbo.StatementImportRows AS importRow
+      ON importRow.StatementImportId = statementImport.StatementImportId
+    GROUP BY
+      statementImport.StatementImportId,
+      statementImport.OriginalFileName,
+      statementImport.BankName,
+      statementImport.Status,
+      statementImport.PageCount,
+      statementImport.CreatedAtUtc
+    ORDER BY statementImport.CreatedAtUtc DESC, statementImport.StatementImportId DESC;
+  `),
+  validDuplicateId
+    ? pool
+        .request()
+        .input('statementImportId', sql.BigInt, duplicateId)
+        .query(`
+          SELECT StatementImportId, OriginalFileName
+          FROM dbo.StatementImports
+          WHERE StatementImportId = @statementImportId;
+        `)
+    : Promise.resolve({ recordset: [] })
+  ,
+  pool.request().query(`
+    SELECT AccountId, Name, BankName
+    FROM dbo.Accounts
+    WHERE IsActive = 1 AND CurrencyCode = 'EUR'
+    ORDER BY Name;
+  `),
+  pool.request().query(`
+    SELECT TOP (30)
+      reconciliation.ExcelReconciliationId,
+      reconciliation.OriginalFileName,
+      reconciliation.Status,
+      reconciliation.CreatedAtUtc,
+      account.Name AS AccountName,
+      COUNT(reconciliationRow.ExcelReconciliationRowId) AS ExcelRowCount,
+      SUM(CASE WHEN reconciliationRow.Status = 'Matched' THEN 1 ELSE 0 END) AS MatchedCount,
+      SUM(CASE WHEN reconciliationRow.Status = 'NoMatch' THEN 1 ELSE 0 END) AS NoMatchCount,
+      SUM(CASE WHEN reconciliationRow.Status = 'Excluded' THEN 1 ELSE 0 END) AS ExcludedCount
+    FROM dbo.ExcelReconciliations AS reconciliation
+    INNER JOIN dbo.Accounts AS account
+      ON account.AccountId = reconciliation.AccountId
+    LEFT JOIN dbo.ExcelReconciliationRows AS reconciliationRow
+      ON reconciliationRow.ExcelReconciliationId =
+        reconciliation.ExcelReconciliationId
+    GROUP BY
+      reconciliation.ExcelReconciliationId,
+      reconciliation.OriginalFileName,
+      reconciliation.Status,
+      reconciliation.CreatedAtUtc,
+      account.Name
+    ORDER BY reconciliation.CreatedAtUtc DESC,
+      reconciliation.ExcelReconciliationId DESC;
+  `)
+]);
+const accounts = accountsResult.recordset;
+const imports = importsResult.recordset;
+const duplicateImport = duplicateResult.recordset[0];
+const excelAccounts = excelAccountsResult.recordset;
+const reconciliations = reconciliationsResult.recordset;
+const dateFormatter = new Intl.DateTimeFormat('it-IT', {
+  dateStyle: 'medium',
+  timeStyle: 'short'
+});
+---
+
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <link rel="stylesheet" href="/styles.css" />
+    <title>Importazioni · Bilancio familiare</title>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>Importazioni</h1>
+        <p>Carica gli estratti PDF ING Direct o Fineco e controlla ogni movimento prima di registrarlo.</p>
+      </div>
+      <nav aria-label="Navigazione principale">
+        <a href="/">Movimenti</a>
+        <a href="/categories">Categorie</a>
+        <a href="/grandmas">Anticipi</a>
+        <a href="/imports">Importazioni</a>
+      </nav>
+    </header>
+
+    {duplicateId && (
+      <p class="notice" role="status">
+        Questo estratto è già stato caricato; non è stato creato un secondo import.
+        {duplicateImport && (
+          <> Apri <a href={`/imports/${duplicateImport.StatementImportId}`}>
+            {duplicateImport.OriginalFileName}
+          </a> per controllarne l’esito.</>
+        )}
+      </p>
+    )}
+
+    <main>
+      <section class="panel">
+        <h2>Riconcilia dati da Excel (.xlsx)</h2>
+        <p>
+          Importa un foglio, mappa le colonne e scegli manualmente le corrispondenze.
+          I movimenti bancari non vengono creati né modificati.
+        </p>
+        {excelAccounts.length === 0 ? (
+          <p>Non ci sono conti attivi in EUR.</p>
+        ) : (
+          <form
+            action="/api/excel-reconciliations"
+            method="post"
+            enctype="multipart/form-data"
+            class="movement-form"
+          >
+            <label>
+              Conto da riconciliare
+              <select name="accountId" required>
+                <option value="">Seleziona un conto</option>
+                {excelAccounts.map((account) => (
+                  <option value={account.AccountId}>
+                    {account.Name} · {account.BankName}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label class="wide">
+              Cartella di lavoro Excel
+              <input
+                type="file"
+                name="file"
+                accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                required
+              />
+            </label>
+            <p class="muted">
+              Sono supportati file .xlsx fino a 5 MB e 3.000 righe. Il file
+              originale non viene conservato.
+            </p>
+            <button type="submit">Esamina cartella di lavoro</button>
+          </form>
+        )}
+      </section>
+
+      <section class="panel">
+        <h2>Riconciliazioni Excel</h2>
+        {reconciliations.length === 0 ? (
+          <p>Non ci sono ancora riconciliazioni.</p>
+        ) : (
+          <div class="import-list">
+            {reconciliations.map((reconciliation) => (
+              <article class="import-card">
+                <div>
+                  <h3>
+                    <a href={`/excel-reconciliations/${reconciliation.ExcelReconciliationId}`}>
+                      {reconciliation.OriginalFileName}
+                    </a>
+                  </h3>
+                  <p>
+                    {reconciliation.AccountName}
+                    {' · '}{reconciliation.ExcelRowCount} righe
+                    {' · '}{dateFormatter.format(reconciliation.CreatedAtUtc)}
+                  </p>
+                  <p>
+                    {reconciliation.Status === 'MappingRequired'
+                      ? 'Mappatura colonne richiesta'
+                      : reconciliation.Status === 'PendingReview'
+                        ? 'In attesa di revisione'
+                        : `Confermata · ${reconciliation.MatchedCount} collegate · ${reconciliation.NoMatchCount} senza corrispondenza · ${reconciliation.ExcludedCount} escluse`}
+                  </p>
+                </div>
+                {reconciliation.Status !== 'Confirmed' && (
+                  <a
+                    class="button-link"
+                    href={`/excel-reconciliations/${reconciliation.ExcelReconciliationId}`}
+                  >
+                    Continua
+                  </a>
+                )}
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section class="panel">
+        <h2>Carica un estratto PDF</h2>
+        {accounts.length === 0 ? (
+          <p>Non ci sono conti ING Direct o Fineco in EUR attivi.</p>
+        ) : (
+          <form
+            action="/api/statement-imports"
+            method="post"
+            enctype="multipart/form-data"
+            class="movement-form"
+          >
+            <label>
+              Conto di destinazione
+              <select name="accountId" required>
+                <option value="">Seleziona un conto</option>
+                {accounts.map((account) => (
+                  <option value={account.AccountId}>
+                    {account.Name} · {account.BankName}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label class="wide">
+              Estratto PDF
+              <input
+                type="file"
+                name="file"
+                accept="application/pdf,.pdf"
+                required
+              />
+            </label>
+            <p class="muted">
+              Il PDF non viene conservato: restano nel database i movimenti estratti,
+              i valori originali e le eventuali correzioni.
+            </p>
+            <button type="submit">Esamina estratto</button>
+          </form>
+        )}
+      </section>
+
+      <section class="panel">
+        <h2>Estratti caricati</h2>
+        {imports.length === 0 ? (
+          <p>Non ci sono ancora importazioni.</p>
+        ) : (
+          <div class="import-list">
+            {imports.map((statementImport) => (
+              <article class="import-card">
+                <div>
+                  <h3>
+                    <a href={`/imports/${statementImport.StatementImportId}`}>
+                      {statementImport.OriginalFileName}
+                    </a>
+                  </h3>
+                  <p>
+                    {statementImport.BankName} · {statementImport.PageCount} pagine
+                    {' · '}{statementImport.MovementCount} righe
+                    {' · '}{dateFormatter.format(statementImport.CreatedAtUtc)}
+                  </p>
+                  <p>
+                    {statementImport.Status === 'PendingReview'
+                      ? 'In attesa di revisione'
+                      : `Confermata · ${statementImport.ImportedCount} importati · ${statementImport.ExcludedCount} esclusi`}
+                  </p>
+                </div>
+                {statementImport.Status === 'PendingReview' && (
+                  <a
+                    class="button-link"
+                    href={`/imports/${statementImport.StatementImportId}`}
+                  >
+                    Continua revisione
+                  </a>
+                )}
+              </article>
+            ))}
+          </div>
+        )}
+        <p class="muted">
+          L'importazione automatica di estratti IsyBank non è ancora disponibile.
+        </p>
+      </section>
+    </main>
+  </body>
+</html>
