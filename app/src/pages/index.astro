@@ -1,6 +1,7 @@
 ---
 import sql from 'mssql';
 import { getDatabasePool } from '../lib/db';
+import { flattenCategoryTree } from '../../shared/categories.mjs';
 
 const username = Astro.locals.user?.username ?? '';
 const pool = await getDatabasePool();
@@ -9,6 +10,7 @@ const [
   grandmaBalanceResult,
   accountsResult,
   categoriesResult,
+  paymentMethodsResult,
   membersResult,
   scopesResult,
   movementsResult,
@@ -55,9 +57,15 @@ const [
       ORDER BY Name;
     `),
     pool.request().query(`
-      SELECT CategoryId, Name, Direction, IsActive
+      SELECT CategoryId, Name, Direction, IsActive, ParentCategoryId
       FROM dbo.Categories
       ORDER BY Direction, IsActive DESC, Name;
+    `),
+    pool.request().query(`
+      SELECT PaymentMethodId, Name
+      FROM dbo.PaymentMethods
+      WHERE IsActive = 1
+      ORDER BY Name;
     `),
     pool.request().query(`
       SELECT MemberId, Name
@@ -83,6 +91,8 @@ const [
         movement.Direction,
         movement.Amount,
         movement.Description,
+        movement.PaymentMethodId,
+        paymentMethod.Name AS PaymentMethodName,
         account.Name AS AccountName,
         account.CurrencyCode,
         status.AllocatedAmount,
@@ -95,6 +105,8 @@ const [
         ON account.AccountId = movement.AccountId
       INNER JOIN dbo.v_MovementAllocationStatus AS status
         ON status.MovementId = movement.MovementId
+      LEFT JOIN dbo.PaymentMethods AS paymentMethod
+        ON paymentMethod.PaymentMethodId = movement.PaymentMethodId
       ORDER BY movement.TransactionDate DESC, movement.MovementId DESC;
     `),
     pool.request().query(`
@@ -150,6 +162,19 @@ const cashFlow = cashFlowResult.recordset[0];
 const outstandingGrandmaAdvances =
   grandmaBalanceResult.recordset[0].OutstandingGrandmaAdvances;
 const categories = categoriesResult.recordset;
+const paymentMethods = paymentMethodsResult.recordset;
+const categoryDepthById = new Map(
+  flattenCategoryTree(categories).map(({ category, depth }) => [
+    category.CategoryId,
+    depth
+  ])
+);
+const indentCategoryName = (category: {
+  CategoryId: number;
+  Name: string;
+}) =>
+  '\u00a0'.repeat((categoryDepthById.get(category.CategoryId) ?? 0) * 2) +
+  category.Name;
 const members = membersResult.recordset;
 const scopes = scopesResult.recordset;
 const movements = movementsResult.recordset;
@@ -295,6 +320,15 @@ const successMessage =
             Descrizione
             <input type="text" name="description" maxlength="500" required />
           </label>
+          <label>
+            Modalità di pagamento
+            <select name="paymentMethodId">
+              <option value="">Non specificata</option>
+              {paymentMethods.map((method) => (
+                <option value={method.PaymentMethodId}>{method.Name}</option>
+              ))}
+            </select>
+          </label>
           <button type="submit">Registra</button>
         </form>
       </section>
@@ -347,6 +381,7 @@ const successMessage =
                           {dateFormatter.format(date)}
                         </time>
                         {' · '}{movement.AccountName}{' · '}{directionLabel}
+                        {movement.PaymentMethodName && ` · ${movement.PaymentMethodName}`}
                       </p>
                     </div>
                     <strong>{currency.format(Number(movement.Amount))}</strong>
@@ -433,7 +468,7 @@ const successMessage =
                                       allocation?.CategoryId === category.CategoryId
                                     }
                                   >
-                                    {category.Name}
+                                    {indentCategoryName(category)}
                                     {!category.IsActive && ' (archiviata)'}
                                   </option>
                                 ))}
@@ -492,7 +527,7 @@ const successMessage =
                               <option value="">Non assegnata</option>
                               {availableCategories.map((category) => (
                                 <option value={category.CategoryId}>
-                                  {category.Name}
+                                  {indentCategoryName(category)}
                                   {!category.IsActive && ' (archiviata)'}
                                 </option>
                               ))}

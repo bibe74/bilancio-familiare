@@ -25,6 +25,7 @@ const pool = await new sql.ConnectionPool({
 }).connect();
 
 const importIds = [];
+let createdCategoryId = null;
 let cookie;
 
 const makePdf = (items) => {
@@ -86,6 +87,8 @@ const makeForm = (rows, action) => {
     form.append('amount', row.amount);
     form.append('description', row.description);
     form.append('rowStatus', row.status);
+    form.append('categoryId', row.categoryId ?? '');
+    form.append('paymentMethodId', row.paymentMethodId ?? '');
   }
   return form;
 };
@@ -386,6 +389,170 @@ try {
   assert.equal(acceptedResult.recordset[0].Status, 'Imported');
   assert.ok(acceptedResult.recordset[0].MovementId);
 
+  // Categoria + modalità di pagamento durante l'importazione.
+  const categoryCreate = new FormData();
+  categoryCreate.append('action', 'create');
+  categoryCreate.append('name', `Categoria sintetica ${randomUUID()}`);
+  categoryCreate.append('direction', 'Expense');
+  const categoryResponse = await fetch(`${baseUrl}/api/categories`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: { cookie, origin },
+    body: categoryCreate
+  });
+  assert.equal(categoryResponse.status, 303);
+  const categoryResult = await pool.request().query(`
+    SELECT TOP (1) CategoryId
+    FROM dbo.Categories
+    WHERE Direction = 'Expense' AND IsActive = 1
+    ORDER BY CategoryId DESC;
+  `);
+  createdCategoryId = categoryResult.recordset[0]?.CategoryId;
+  assert.ok(createdCategoryId);
+
+  const paymentMethodResult = await pool.request().query(`
+    SELECT TOP (1) PaymentMethodId
+    FROM dbo.PaymentMethods
+    WHERE Name = N'PayPal' AND IsActive = 1;
+  `);
+  const paymentMethodId = paymentMethodResult.recordset[0]?.PaymentMethodId;
+  assert.ok(paymentMethodId);
+
+  const comboUpload = new FormData();
+  comboUpload.append('accountId', String(accountId));
+  comboUpload.append(
+    'file',
+    new Blob([
+      makePdf([
+        { x: 62, y: 470, text: '10/02/2026' },
+        { x: 220, y: 470, text: '10,00' },
+        { x: 321, y: 470, text: 'CATEGORIA E METODO' },
+        { x: 62, y: 440, text: '11/02/2026' },
+        { x: 220, y: 440, text: '20,00' },
+        { x: 321, y: 440, text: 'SOLO CATEGORIA' },
+        { x: 62, y: 410, text: '12/02/2026' },
+        { x: 220, y: 410, text: '30,00' },
+        { x: 321, y: 410, text: 'SOLO METODO' },
+        { x: 62, y: 380, text: '13/02/2026' },
+        { x: 220, y: 380, text: '40,00' },
+        { x: 321, y: 380, text: 'NESSUNO DEI DUE' }
+      ])
+    ], { type: 'application/pdf' }),
+    `combo-${randomUUID()}.pdf`
+  );
+  const comboUploaded = await postForm(
+    `${baseUrl}/api/statement-imports`,
+    comboUpload
+  );
+  assert.equal(comboUploaded.status, 303);
+  const comboPreviewPath = new URL(
+    comboUploaded.headers.get('location'),
+    baseUrl
+  ).pathname;
+  const comboImportId = comboPreviewPath.split('/').at(-1);
+  assert.match(comboImportId, /^\d+$/);
+  importIds.push(comboImportId);
+
+  const comboRowsResult = await pool
+    .request()
+    .input('statementImportId', sql.BigInt, comboImportId)
+    .query(`
+      SELECT
+        StatementImportRowId,
+        CONVERT(char(10), TransactionDate, 23) AS TransactionDate,
+        Direction,
+        CONVERT(varchar(50), Amount) AS Amount,
+        Description
+      FROM dbo.StatementImportRows
+      WHERE StatementImportId = @statementImportId
+      ORDER BY RowNumber;
+    `);
+  assert.equal(comboRowsResult.recordset.length, 4);
+  const [comboBoth, comboCategoryOnly, comboMethodOnly, comboNone] =
+    comboRowsResult.recordset;
+  const comboRows = [
+    {
+      id: String(comboBoth.StatementImportRowId),
+      transactionDate: comboBoth.TransactionDate,
+      direction: comboBoth.Direction,
+      amount: comboBoth.Amount,
+      description: comboBoth.Description,
+      status: 'Pending',
+      categoryId: String(createdCategoryId),
+      paymentMethodId: String(paymentMethodId)
+    },
+    {
+      id: String(comboCategoryOnly.StatementImportRowId),
+      transactionDate: comboCategoryOnly.TransactionDate,
+      direction: comboCategoryOnly.Direction,
+      amount: comboCategoryOnly.Amount,
+      description: comboCategoryOnly.Description,
+      status: 'Pending',
+      categoryId: String(createdCategoryId),
+      paymentMethodId: ''
+    },
+    {
+      id: String(comboMethodOnly.StatementImportRowId),
+      transactionDate: comboMethodOnly.TransactionDate,
+      direction: comboMethodOnly.Direction,
+      amount: comboMethodOnly.Amount,
+      description: comboMethodOnly.Description,
+      status: 'Pending',
+      categoryId: '',
+      paymentMethodId: String(paymentMethodId)
+    },
+    {
+      id: String(comboNone.StatementImportRowId),
+      transactionDate: comboNone.TransactionDate,
+      direction: comboNone.Direction,
+      amount: comboNone.Amount,
+      description: comboNone.Description,
+      status: 'Pending',
+      categoryId: '',
+      paymentMethodId: ''
+    }
+  ];
+  const comboConfirmed = await postForm(
+    `${baseUrl}/api/statement-imports/${comboImportId}`,
+    makeForm(comboRows, 'confirm')
+  );
+  assert.equal(comboConfirmed.status, 303);
+
+  const comboResult = await pool
+    .request()
+    .input('statementImportId', sql.BigInt, comboImportId)
+    .query(`
+      SELECT
+        importRow.Description,
+        movement.PaymentMethodId,
+        allocation.AllocationId
+      FROM dbo.StatementImportRows AS importRow
+      INNER JOIN dbo.Movements AS movement
+        ON movement.MovementId = importRow.MovementId
+      LEFT JOIN dbo.MovementAllocations AS allocation
+        ON allocation.MovementId = movement.MovementId
+      WHERE importRow.StatementImportId = @statementImportId
+      ORDER BY importRow.RowNumber;
+    `);
+  assert.equal(comboResult.recordset.length, 4);
+  const byDescription = new Map(
+    comboResult.recordset.map((row) => [row.Description, row])
+  );
+  assert.equal(
+    byDescription.get('CATEGORIA E METODO').PaymentMethodId,
+    paymentMethodId
+  );
+  assert.ok(byDescription.get('CATEGORIA E METODO').AllocationId);
+  assert.ok(byDescription.get('SOLO CATEGORIA').AllocationId);
+  assert.equal(byDescription.get('SOLO CATEGORIA').PaymentMethodId, null);
+  assert.equal(
+    byDescription.get('SOLO METODO').PaymentMethodId,
+    paymentMethodId
+  );
+  assert.equal(byDescription.get('SOLO METODO').AllocationId, null);
+  assert.equal(byDescription.get('NESSUNO DEI DUE').PaymentMethodId, null);
+  assert.equal(byDescription.get('NESSUNO DEI DUE').AllocationId, null);
+
   const unsupportedFile = `unsupported-${randomUUID()}.pdf`;
   const unsupportedForm = new FormData();
   unsupportedForm.append('accountId', String(accountId));
@@ -442,6 +609,9 @@ try {
             WHERE StatementImportId = @statementImportId
               AND MovementId IS NOT NULL;
 
+            DELETE FROM dbo.MovementAllocations
+            WHERE MovementId IN (SELECT MovementId FROM @movementIds);
+
             DELETE FROM dbo.Movements
             WHERE MovementId IN (SELECT MovementId FROM @movementIds);
 
@@ -450,6 +620,12 @@ try {
             DELETE FROM dbo.StatementImports
             WHERE StatementImportId = @statementImportId;
           `);
+      }
+      if (createdCategoryId != null) {
+        await transaction
+          .request()
+          .input('categoryId', sql.Int, createdCategoryId)
+          .query('DELETE FROM dbo.Categories WHERE CategoryId = @categoryId;');
       }
       await transaction.commit();
     } catch (error) {

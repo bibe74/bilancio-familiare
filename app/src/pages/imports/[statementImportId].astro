@@ -1,6 +1,7 @@
 ---
 import sql from 'mssql';
 import { getDatabasePool } from '../../lib/db';
+import { flattenCategoryTree } from '../../../shared/categories.mjs';
 
 const rawImportId = Astro.params.statementImportId ?? '';
 const validImportId = /^\d{1,19}$/.test(rawImportId);
@@ -9,6 +10,34 @@ if (!validImportId) {
 }
 
 const pool = await getDatabasePool();
+const [categoriesResult, paymentMethodsResult] = await Promise.all([
+  pool.request().query(`
+    SELECT CategoryId, Name, Direction, IsActive, ParentCategoryId
+    FROM dbo.Categories
+    ORDER BY Direction, IsActive DESC, Name;
+  `),
+  pool.request().query(`
+    SELECT PaymentMethodId, Name
+    FROM dbo.PaymentMethods
+    WHERE IsActive = 1
+    ORDER BY Name;
+  `)
+]);
+const categories = categoriesResult.recordset;
+const paymentMethods = paymentMethodsResult.recordset;
+const indentLabel = (depth: number) => '\u00a0'.repeat(depth * 2);
+const categoryOptionsByDirection = {
+  Expense: flattenCategoryTree(
+    categories.filter(
+      (category) => category.Direction === 'Expense' && category.IsActive
+    )
+  ),
+  Income: flattenCategoryTree(
+    categories.filter(
+      (category) => category.Direction === 'Income' && category.IsActive
+    )
+  )
+};
 const importResult = validImportId
   ? await pool
       .request()
@@ -52,7 +81,9 @@ const [rowsResult, duplicatesResult] = statementImport
           CONVERT(varchar(50), Amount) AS Amount,
           Description,
           Status,
-          MovementId
+          MovementId,
+          CategoryId,
+          PaymentMethodId
         FROM dbo.StatementImportRows
         WHERE StatementImportId = @statementImportId
         ORDER BY RowNumber;
@@ -184,6 +215,8 @@ const successMessage =
                       <th>Tipo</th>
                       <th>Importo</th>
                       <th>Descrizione</th>
+                      <th>Categoria</th>
+                      <th>Modalità di pagamento</th>
                       <th>Esito</th>
                     </tr>
                   </thead>
@@ -262,6 +295,32 @@ const successMessage =
                             rows="3"
                             aria-label={`Descrizione riga ${row.RowNumber}`}
                           >{row.Description}</textarea>
+                        </td>
+                        <td>
+                          <select
+                            name="categoryId"
+                            value={row.CategoryId != null ? String(row.CategoryId) : ''}
+                            aria-label={`Categoria riga ${row.RowNumber}`}
+                          >
+                            <option value="">Nessuna</option>
+                            {categoryOptionsByDirection[row.Direction].map((option) => (
+                              <option value={option.category.CategoryId}>
+                                {indentLabel(option.depth)}{option.category.Name}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                        <td>
+                          <select
+                            name="paymentMethodId"
+                            value={row.PaymentMethodId != null ? String(row.PaymentMethodId) : ''}
+                            aria-label={`Modalità di pagamento riga ${row.RowNumber}`}
+                          >
+                            <option value="">Nessuna</option>
+                            {paymentMethods.map((method) => (
+                              <option value={method.PaymentMethodId}>{method.Name}</option>
+                            ))}
+                          </select>
                         </td>
                         <td>
                           <select

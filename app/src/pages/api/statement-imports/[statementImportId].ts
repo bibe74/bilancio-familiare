@@ -21,6 +21,8 @@ type SubmittedRow = {
   amount: string;
   description: string;
   status: 'Pending' | 'NeedsReview' | 'DuplicateAccepted' | 'Excluded';
+  categoryId: number | null;
+  paymentMethodId: number | null;
 };
 
 const parseIdentifier = (value: string | undefined) => {
@@ -38,6 +40,17 @@ const isDate = (value: string) => {
   const parsed = new Date(`${value}T00:00:00.000Z`);
   return !Number.isNaN(parsed.getTime()) &&
     parsed.toISOString().startsWith(value);
+};
+
+const parseOptionalId = (value: string) => {
+  if (value === '') {
+    return null;
+  }
+  if (!/^\d{1,10}$/.test(value)) {
+    return Number.NaN;
+  }
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : Number.NaN;
 };
 
 export const POST: APIRoute = async ({ request, params, redirect }) => {
@@ -76,13 +89,31 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
     formFields.map((field) => [field, form.getAll(field)])
   ) as Record<(typeof formFields)[number], FormDataEntryValue[]>;
   const rowCount = fields.rowId.length;
+  const optionalFieldValues = (values: FormDataEntryValue[]) => {
+    if (values.length === 0) {
+      return Array.from({ length: rowCount }, () => '');
+    }
+    if (
+      values.length !== rowCount ||
+      values.some((value) => typeof value !== 'string')
+    ) {
+      return null;
+    }
+    return values as string[];
+  };
+  const categoryIdValues = optionalFieldValues(form.getAll('categoryId'));
+  const paymentMethodIdValues = optionalFieldValues(
+    form.getAll('paymentMethodId')
+  );
   if (
     rowCount === 0 ||
     rowCount > 1000 ||
     formFields.some((field) => fields[field].length !== rowCount) ||
     formFields.some((field) =>
       fields[field].some((value) => typeof value !== 'string')
-    )
+    ) ||
+    categoryIdValues === null ||
+    paymentMethodIdValues === null
   ) {
     return new Response('Invalid statement review rows.', { status: 400 });
   }
@@ -131,10 +162,20 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
       }
     }
 
+    const categoryId = parseOptionalId(categoryIdValues[index]);
+    const paymentMethodId = parseOptionalId(paymentMethodIdValues[index]);
+    if (Number.isNaN(categoryId) || Number.isNaN(paymentMethodId)) {
+      return new Response('Select a valid category and payment method.', {
+        status: 400
+      });
+    }
+
     submittedRows.push({
       ...row,
       direction: row.direction as SubmittedRow['direction'],
-      status: row.status as SubmittedRow['status']
+      status: row.status as SubmittedRow['status'],
+      categoryId: row.status === 'Excluded' ? null : categoryId,
+      paymentMethodId: row.status === 'Excluded' ? null : paymentMethodId
     });
   }
 
@@ -195,6 +236,78 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
       return new Response('The import account is no longer active or supported.', {
         status: 409
       });
+    }
+
+    const categoryResult = await transaction.request().query(`
+      SELECT CategoryId, Direction, IsActive
+      FROM dbo.Categories;
+    `);
+    const categoriesById = new Map<
+      number,
+      { Direction: string; IsActive: boolean }
+    >();
+    for (const category of categoryResult.recordset) {
+      categoriesById.set(category.CategoryId, category);
+    }
+
+    const paymentMethodResult = await transaction.request().query(`
+      SELECT PaymentMethodId
+      FROM dbo.PaymentMethods
+      WHERE IsActive = 1;
+    `);
+    const activePaymentMethodIds = new Set(
+      paymentMethodResult.recordset.map(
+        (paymentMethod: { PaymentMethodId: number }) =>
+          paymentMethod.PaymentMethodId
+      )
+    );
+
+    for (const row of submittedRows) {
+      if (row.status === 'Excluded') {
+        continue;
+      }
+      if (row.categoryId !== null) {
+        const category = categoriesById.get(row.categoryId);
+        if (
+          !category ||
+          !category.IsActive ||
+          category.Direction !== row.direction
+        ) {
+          await transaction.rollback();
+          return new Response(
+            'Select active categories matching each row direction.',
+            { status: 400 }
+          );
+        }
+      }
+      if (
+        row.paymentMethodId !== null &&
+        !activePaymentMethodIds.has(row.paymentMethodId)
+      ) {
+        await transaction.rollback();
+        return new Response('Select a valid payment method.', { status: 400 });
+      }
+    }
+
+    let householdScopeId: number | null = null;
+    if (
+      action === 'confirm' &&
+      submittedRows.some(
+        (row) => row.status !== 'Excluded' && row.categoryId !== null
+      )
+    ) {
+      const householdScopeResult = await transaction.request().query(`
+        SELECT ScopeId
+        FROM dbo.FinanceScopes
+        WHERE ScopeKey = N'Household' AND IsActive = 1;
+      `);
+      householdScopeId = householdScopeResult.recordset[0]?.ScopeId ?? null;
+      if (householdScopeId === null) {
+        await transaction.rollback();
+        return new Response('The household scope is unavailable.', {
+          status: 409
+        });
+      }
     }
 
     const existingRows = await transaction
@@ -276,7 +389,10 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
       if (row.status === 'Excluded') {
         await request.query(`
           UPDATE dbo.StatementImportRows
-          SET Status = 'Excluded'
+          SET
+            Status = 'Excluded',
+            CategoryId = NULL,
+            PaymentMethodId = NULL
           WHERE StatementImportRowId = @rowId
             AND StatementImportId = @statementImportId;
         `);
@@ -292,7 +408,9 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
         .input('direction', sql.VarChar(7), row.direction)
         .input('amount', sql.Decimal(19, 2), row.amount)
         .input('description', sql.NVarChar(500), row.description.trim())
-        .input('rowStatus', sql.VarChar(20), row.status);
+        .input('rowStatus', sql.VarChar(20), row.status)
+        .input('categoryId', sql.Int, row.categoryId)
+        .input('paymentMethodId', sql.Int, row.paymentMethodId);
 
       if (action === 'save') {
         await request.query(`
@@ -302,7 +420,9 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
             Direction = @direction,
             Amount = @amount,
             Description = @description,
-            Status = @rowStatus
+            Status = @rowStatus,
+            CategoryId = @categoryId,
+            PaymentMethodId = @paymentMethodId
           WHERE StatementImportRowId = @rowId
             AND StatementImportId = @statementImportId;
         `);
@@ -311,19 +431,30 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
 
       const movementResult = await request
         .input('accountId', sql.Int, statementImport.AccountId)
+        .input('scopeId', sql.Int, householdScopeId)
         .query(`
           DECLARE @createdMovement TABLE (MovementId bigint NOT NULL);
 
           INSERT INTO dbo.Movements
-            (AccountId, TransactionDate, Direction, Amount, Description)
+            (AccountId, TransactionDate, Direction, Amount, Description, PaymentMethodId)
           OUTPUT INSERTED.MovementId INTO @createdMovement
           VALUES (
             @accountId,
             @transactionDate,
             @direction,
             @amount,
-            @description
+            @description,
+            @paymentMethodId
           );
+
+          DECLARE @movementId bigint = (SELECT MovementId FROM @createdMovement);
+
+          IF @categoryId IS NOT NULL
+          BEGIN
+            INSERT INTO dbo.MovementAllocations
+              (MovementId, CategoryId, MemberId, ScopeId, Amount)
+            VALUES (@movementId, @categoryId, NULL, @scopeId, @amount);
+          END;
 
           UPDATE dbo.StatementImportRows
           SET
@@ -332,7 +463,9 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
             Amount = @amount,
             Description = @description,
             Status = 'Imported',
-            MovementId = (SELECT MovementId FROM @createdMovement)
+            MovementId = @movementId,
+            CategoryId = @categoryId,
+            PaymentMethodId = @paymentMethodId
           WHERE StatementImportRowId = @rowId
             AND StatementImportId = @statementImportId;
 

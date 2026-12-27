@@ -1,22 +1,30 @@
 ---
 import sql from 'mssql';
 import { getDatabasePool } from '../lib/db';
+import { flattenCategoryTree } from '../../shared/categories.mjs';
 
 const pool = await getDatabasePool();
 const result = await pool.request().query(`
-  SELECT CategoryId, Name, Direction, IsActive
+  SELECT CategoryId, Name, Direction, IsActive, ParentCategoryId
   FROM dbo.Categories
-  ORDER BY IsActive DESC, Direction, Name;
+  ORDER BY Direction, IsActive DESC, Name;
 `);
 const categories = result.recordset;
+const hierarchy = flattenCategoryTree(categories);
+const activeParentOptions = hierarchy.filter(
+  ({ category }) => category.IsActive
+);
+const indentLabel = (depth: number) => '\u00a0'.repeat(depth * 2);
 const successMessage =
   Astro.url.searchParams.get('success') === 'created'
     ? 'Categoria creata.'
     : Astro.url.searchParams.get('success') === 'renamed'
       ? 'Categoria rinominata senza modificare le classificazioni storiche.'
-      : Astro.url.searchParams.get('success') === 'updated'
-        ? 'Stato della categoria aggiornato.'
-        : null;
+      : Astro.url.searchParams.get('success') === 'moved'
+        ? 'Categoria spostata nella gerarchia.'
+        : Astro.url.searchParams.get('success') === 'updated'
+          ? 'Stato della categoria aggiornato.'
+          : null;
 ---
 
 <!doctype html>
@@ -46,7 +54,7 @@ const successMessage =
     <main>
       <section class="panel">
         <h2>Nuova categoria</h2>
-        <form action="/api/categories" method="post" class="category-form">
+        <form id="category-create-form" action="/api/categories" method="post" class="category-form">
           <input type="hidden" name="action" value="create" />
           <label>
             Nome
@@ -59,6 +67,20 @@ const successMessage =
               <option value="Income">Entrata</option>
             </select>
           </label>
+          <label>
+            Categoria padre
+            <select name="parentCategoryId">
+              <option value="">Nessuna (radice)</option>
+              {activeParentOptions.map((option) => (
+                <option
+                  value={option.category.CategoryId}
+                  data-direction={option.category.Direction}
+                >
+                  {indentLabel(option.depth)}{option.category.Name}
+                </option>
+              ))}
+            </select>
+          </label>
           <button type="submit">Crea categoria</button>
         </form>
       </section>
@@ -69,13 +91,17 @@ const successMessage =
           <p>Non ci sono ancora categorie.</p>
         ) : (
           <div class="category-list">
-            {categories.map((category) => (
-              <article class:list={{ category: true, inactive: !category.IsActive }}>
+            {hierarchy.map(({ category, depth, path }) => (
+              <article
+                class:list={{ category: true, inactive: !category.IsActive }}
+                style={`margin-left: ${depth * 1.25}rem`}
+              >
                 <div>
                   <h3>{category.Name}</h3>
                   <p>
                     {category.Direction === 'Income' ? 'Entrata' : 'Uscita'}
                     {' · '}{category.IsActive ? 'Attiva' : 'Archiviata'}
+                    {depth > 0 && <span class="muted"> · {path}</span>}
                   </p>
                 </div>
                 {category.IsActive ? (
@@ -100,6 +126,35 @@ const successMessage =
                       <button type="submit" class="secondary">
                         Rinomina
                       </button>
+                    </form>
+                    <form action="/api/categories" method="post" class="inline-form">
+                      <input type="hidden" name="action" value="move" />
+                      <input
+                        type="hidden"
+                        name="categoryId"
+                        value={category.CategoryId}
+                      />
+                      <label>
+                        Sposta sotto
+                        <select
+                          name="parentCategoryId"
+                          value={category.ParentCategoryId ?? ''}
+                        >
+                          <option value="">(radice)</option>
+                          {activeParentOptions
+                            .filter(
+                              (option) =>
+                                option.category.Direction === category.Direction &&
+                                option.category.CategoryId !== category.CategoryId
+                            )
+                            .map((option) => (
+                              <option value={option.category.CategoryId}>
+                                {indentLabel(option.depth)}{option.category.Name}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                      <button type="submit" class="secondary">Sposta</button>
                     </form>
                     <form action="/api/categories" method="post">
                       <input type="hidden" name="action" value="deactivate" />
@@ -128,5 +183,26 @@ const successMessage =
         )}
       </section>
     </main>
+
+    <script>
+      const createForm = document.getElementById('category-create-form');
+      const direction = createForm?.querySelector('[name="direction"]');
+      const parent = createForm?.querySelector('[name="parentCategoryId"]');
+      if (direction && parent) {
+        const filterParentOptions = () => {
+          for (const option of parent.options) {
+            if (option.value === '') {
+              option.hidden = false;
+              continue;
+            }
+            const matches = option.dataset.direction === direction.value;
+            option.hidden = !matches;
+            option.disabled = !matches;
+          }
+        };
+        direction.addEventListener('change', filterParentOptions);
+        filterParentOptions();
+      }
+    </script>
   </body>
 </html>

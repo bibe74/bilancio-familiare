@@ -30,6 +30,7 @@ export const POST: APIRoute = async ({ request, redirect }) => {
   const directionField = form.get('direction');
   const amountField = form.get('amount');
   const descriptionField = form.get('description');
+  const paymentMethodIdField = form.get('paymentMethodId');
   const accountId =
     typeof accountIdField === 'string' ? Number(accountIdField) : NaN;
   const transactionDate =
@@ -37,6 +38,16 @@ export const POST: APIRoute = async ({ request, redirect }) => {
   const amount = typeof amountField === 'string' ? amountField : '';
   const description =
     typeof descriptionField === 'string' ? descriptionField.trim() : '';
+  const paymentMethodId =
+    typeof paymentMethodIdField === 'string' && paymentMethodIdField !== ''
+      ? Number(paymentMethodIdField)
+      : null;
+  if (
+    paymentMethodId !== null &&
+    (!Number.isSafeInteger(paymentMethodId) || paymentMethodId < 1)
+  ) {
+    return new Response('Enter valid movement details.', { status: 400 });
+  }
   if (
     !Number.isSafeInteger(accountId) ||
     accountId < 1 ||
@@ -63,6 +74,20 @@ export const POST: APIRoute = async ({ request, redirect }) => {
   }
 
   const pool = await getDatabasePool();
+  if (paymentMethodId !== null) {
+    const paymentMethodResult = await pool
+      .request()
+      .input('paymentMethodId', sql.Int, paymentMethodId)
+      .query(`
+        SELECT 1
+        FROM dbo.PaymentMethods
+        WHERE PaymentMethodId = @paymentMethodId AND IsActive = 1;
+      `);
+    if (paymentMethodResult.recordset.length !== 1) {
+      return new Response('Active payment method not found.', { status: 400 });
+    }
+  }
+
   const result = await pool
     .request()
     .input('accountId', sql.Int, accountId)
@@ -70,11 +95,12 @@ export const POST: APIRoute = async ({ request, redirect }) => {
     .input('direction', sql.VarChar(7), directionField)
     .input('amount', sql.Decimal(19, 2), amount)
     .input('description', sql.NVarChar(500), description)
+    .input('paymentMethodId', sql.Int, paymentMethodId)
     .query(`
       INSERT INTO dbo.Movements
-        (AccountId, TransactionDate, Direction, Amount, Description)
+        (AccountId, TransactionDate, Direction, Amount, Description, PaymentMethodId)
       OUTPUT INSERTED.MovementId
-      SELECT account.AccountId, @transactionDate, @direction, @amount, @description
+      SELECT account.AccountId, @transactionDate, @direction, @amount, @description, @paymentMethodId
       FROM dbo.Accounts AS account
       WHERE account.AccountId = @accountId AND account.IsActive = 1;
     `);
