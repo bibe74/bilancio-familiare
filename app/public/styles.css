@@ -15,6 +15,10 @@ body {
   padding: 1.5rem;
 }
 
+body.spreadsheet-review {
+  max-width: 1500px;
+}
+
 header,
 header nav,
 .movement-heading,
@@ -197,6 +201,71 @@ button.danger {
 
 .import-table td:nth-child(5) {
   min-width: 320px;
+}
+
+.spreadsheet-table {
+  min-width: 0;
+  table-layout: fixed;
+  width: 100%;
+}
+
+.spreadsheet-table th:nth-child(1) {
+  width: 10%;
+}
+
+.spreadsheet-table th:nth-child(2) {
+  width: 12%;
+}
+
+.spreadsheet-table th:nth-child(3) {
+  width: 16%;
+}
+
+.spreadsheet-table th:nth-child(4) {
+  width: 10%;
+}
+
+.spreadsheet-table th:nth-child(5) {
+  width: 20%;
+}
+
+.spreadsheet-table th:nth-child(6) {
+  width: 18%;
+}
+
+.spreadsheet-table th:nth-child(7) {
+  width: 14%;
+}
+
+.spreadsheet-table td,
+.spreadsheet-table th {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.spreadsheet-table td:first-child {
+  min-width: 0;
+}
+
+.spreadsheet-table td:nth-child(5) {
+  min-width: 0;
+}
+
+.import-table.spreadsheet-table details {
+  max-width: 100%;
+}
+
+.spreadsheet-table input,
+.spreadsheet-table select,
+.spreadsheet-table textarea {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.spreadsheet-table textarea {
+  min-height: 2.6rem;
+  resize: vertical;
 }
 
 .import-table details {

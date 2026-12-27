@@ -100,7 +100,7 @@ const includeable = (row: { Status: string; ReviewMessage: string | null }) =>
     <link rel="stylesheet" href="/styles.css" />
     <title>Revisione registro spese · Bilancio familiare</title>
   </head>
-  <body>
+  <body class="spreadsheet-review">
     <header>
       <div>
         <h1>Revisione registro spese</h1>
@@ -144,7 +144,7 @@ const includeable = (row: { Status: string; ReviewMessage: string | null }) =>
               class="import-review-form"
             >
               <div class="import-table-wrap">
-                <table class="import-table">
+                <table class="import-table spreadsheet-table">
                   <thead>
                     <tr>
                       <th>Riga</th>
@@ -196,7 +196,7 @@ const includeable = (row: { Status: string; ReviewMessage: string | null }) =>
                           <textarea
                             name="description"
                             maxlength="500"
-                            rows="3"
+                            rows="2"
                             aria-label={`Descrizione riga ${row.RowNumber}`}
                           >{row.Description ?? ''}</textarea>
                         </td>
@@ -279,7 +279,7 @@ const includeable = (row: { Status: string; ReviewMessage: string | null }) =>
             </form>
           ) : (
             <div class="import-table-wrap">
-              <table class="import-table">
+              <table class="import-table spreadsheet-table">
                 <thead>
                   <tr>
                     <th>Riga</th>
