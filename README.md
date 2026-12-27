@@ -96,6 +96,12 @@ La pagina di anteprima permette di correggere data, tipo, importo e descrizione 
 
 Il PDF non viene conservato. I valori estratti e le correzioni rimangono nel database per documentare l'importazione; i movimenti vengono creati solo con **Conferma**.
 
+### Registro Spese casa (.xlsx)
+
+Nella pagina **Importazioni** puoi caricare una cartella di lavoro `.xlsx` con i fogli `Log` e `Setup` (fino a 5 MB). Il foglio `Log` contiene le righe del registro con data, descrizione, modalità di pagamento, sottocategoria, categoria, macrocategoria e gli importi di uscita e di entrata; il foglio `Setup` contiene le tabelle di riferimento di conti, modalità di pagamento e gerarchia delle categorie. Il file originale non viene conservato.
+
+Per ogni riga con un solo importo viene proposto un movimento di uscita o di entrata; le righe con entrambi gli importi sono proposte come giroconti collegati. Conto, categoria foglia (creata se mancante, con ripartizione a importo pieno sull'ambito **Familiare**) e modalità di pagamento vengono ricavati da `Setup`. Alla conferma vengono creati anche i conti mancanti. Le righe con modalità/categoria non riconosciute, giroconti tra conti dello stesso istituto o possibili duplicati restano da verificare e devono essere escluse o risolte prima della conferma; caricare di nuovo lo stesso file non crea un secondo import.
+
 ### Riconciliazione Excel
 
 La funzione accetta cartelle di lavoro `.xlsx` fino a 5 MB, con un massimo di 10 fogli visibili, 40 colonne e 3.000 righe complessive. La prima riga del foglio selezionato deve contenere le intestazioni. I file `.xls` e gli altri formati non sono supportati.

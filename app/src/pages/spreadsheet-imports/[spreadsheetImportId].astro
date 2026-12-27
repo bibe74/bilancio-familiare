@@ -1,0 +1,333 @@
+---
+import sql from 'mssql';
+import { getDatabasePool } from '../../lib/db';
+
+const rawImportId = Astro.params.spreadsheetImportId ?? '';
+const validImportId = /^\d{1,19}$/.test(rawImportId);
+if (!validImportId) {
+  Astro.response.status = 400;
+}
+
+const pool = await getDatabasePool();
+const importResult = validImportId
+  ? await pool
+      .request()
+      .input('spreadsheetImportId', sql.BigInt, rawImportId)
+      .query(`
+        SELECT
+          SpreadsheetImportId,
+          OriginalFileName,
+          Status,
+          CreatedAtUtc,
+          ConfirmedAtUtc
+        FROM dbo.SpreadsheetImports
+        WHERE SpreadsheetImportId = @spreadsheetImportId;
+      `)
+  : { recordset: [] };
+const spreadsheetImport = importResult.recordset[0];
+if (validImportId && !spreadsheetImport) {
+  Astro.response.status = 404;
+}
+
+const rowsResult = spreadsheetImport
+  ? await pool
+      .request()
+      .input('spreadsheetImportId', sql.BigInt, rawImportId)
+      .query(`
+        SELECT
+          SpreadsheetImportRowId,
+          RowNumber,
+          OriginalValuesJson,
+          CONVERT(char(10), TransactionDate, 23) AS TransactionDate,
+          Description,
+          IsTransfer,
+          CONVERT(varchar(50), ExpenseAmount) AS ExpenseAmount,
+          CONVERT(varchar(50), IncomeAmount) AS IncomeAmount,
+          ExpensePaymentMethodName,
+          IncomePaymentMethodName,
+          ExpenseAccountName,
+          IncomeAccountName,
+          MacroCategory,
+          CategoryName,
+          SubcategoryName,
+          Status,
+          ReviewMessage,
+          ExpenseMovementId,
+          IncomeMovementId
+        FROM dbo.SpreadsheetImportRows
+        WHERE SpreadsheetImportId = @spreadsheetImportId
+        ORDER BY RowNumber;
+      `)
+  : { recordset: [] };
+
+const rows = rowsResult.recordset.map((row) => ({
+  ...row,
+  OriginalValues: JSON.parse(row.OriginalValuesJson) as Record<string, string>
+}));
+const includedCount = rows.filter(
+  (row) => !['Excluded', 'NeedsReview'].includes(row.Status)
+).length;
+const excludedCount = rows.filter((row) => row.Status === 'Excluded').length;
+const unresolvedCount = rows.filter((row) => row.Status === 'NeedsReview').length;
+const successMessage =
+  Astro.url.searchParams.get('success') === 'saved'
+    ? 'Correzioni salvate.'
+    : Astro.url.searchParams.get('success') === 'confirmed'
+      ? 'Importazione confermata e movimenti registrati.'
+      : null;
+const currency = new Intl.NumberFormat('it-IT', {
+  style: 'currency',
+  currency: 'EUR'
+});
+const kindLabel = (row: { IsTransfer: boolean; ExpenseAmount: string | null }) =>
+  row.IsTransfer ? 'Giroconto' : row.ExpenseAmount !== null ? 'Uscita' : 'Entrata';
+const isResolvableDuplicate = (row: {
+  Status: string;
+  ReviewMessage: string | null;
+}) =>
+  row.Status === 'NeedsReview' &&
+  row.ReviewMessage === 'Possibile duplicato di un movimento già registrato';
+const includeable = (row: { Status: string; ReviewMessage: string | null }) =>
+  ['Pending', 'DuplicateAccepted'].includes(row.Status) ||
+  isResolvableDuplicate(row);
+---
+
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <link rel="stylesheet" href="/styles.css" />
+    <title>Revisione registro spese · Bilancio familiare</title>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>Revisione registro spese</h1>
+        <p>Controlla, correggi o escludi le righe prima di registrare i movimenti.</p>
+      </div>
+      <nav aria-label="Navigazione principale">
+        <a href="/">Movimenti</a>
+        <a href="/categories">Categorie</a>
+        <a href="/grandmas">Anticipi</a>
+        <a href="/imports">Importazioni</a>
+      </nav>
+    </header>
+
+    {successMessage && <p class="notice" role="status">{successMessage}</p>}
+
+    {!spreadsheetImport ? (
+      <main><section class="panel"><p>Importazione non trovata.</p></section></main>
+    ) : (
+      <main>
+        <section class="panel">
+          <h2>{spreadsheetImport.OriginalFileName}</h2>
+          <p>
+            {rows.length} righe rilevate
+            {' · '}stato: {spreadsheetImport.Status === 'PendingReview'
+              ? 'in attesa di revisione'
+              : 'confermata'}
+            {' · '}{includedCount} da includere
+            {' · '}{unresolvedCount} da verificare
+            {' · '}{excludedCount} esclusi
+          </p>
+        </section>
+
+        <section class="panel">
+          <h2>{spreadsheetImport.Status === 'PendingReview'
+            ? 'Righe da verificare'
+            : 'Esito dell’importazione'}</h2>
+          {spreadsheetImport.Status === 'PendingReview' ? (
+            <form
+              action={`/api/spreadsheet-imports/${spreadsheetImport.SpreadsheetImportId}`}
+              method="post"
+              class="import-review-form"
+            >
+              <div class="import-table-wrap">
+                <table class="import-table">
+                  <thead>
+                    <tr>
+                      <th>Riga</th>
+                      <th>Data</th>
+                      <th>Descrizione</th>
+                      <th>Tipo e importi</th>
+                      <th>Conto e modalità</th>
+                      <th>Categoria</th>
+                      <th>Esito</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((row) => (
+                      <tr
+                        class:excluded={row.Status === 'Excluded'}
+                        class:duplicate={row.Status === 'NeedsReview'}
+                      >
+                        <td>
+                          <input
+                            type="hidden"
+                            name="rowId"
+                            value={row.SpreadsheetImportRowId}
+                          />
+                          {row.RowNumber}
+                          {row.ReviewMessage && (
+                            <p class="duplicate-warning">{row.ReviewMessage}</p>
+                          )}
+                          {row.ExpenseMovementId && <p>Mov. uscita #{row.ExpenseMovementId}</p>}
+                          {row.IncomeMovementId && <p>Mov. entrata #{row.IncomeMovementId}</p>}
+                          <details>
+                            <summary>Valori estratti</summary>
+                            <p>{row.OriginalValues.date} · {row.OriginalValues.description}</p>
+                            <p>
+                              Uscita: {row.OriginalValues.expenseAmount || '—'}
+                              {' · '}Entrata: {row.OriginalValues.incomeAmount || '—'}
+                            </p>
+                            <p>{row.OriginalValues.macroCategory} › {row.OriginalValues.category} › {row.OriginalValues.subcategory}</p>
+                          </details>
+                        </td>
+                        <td>
+                          <input
+                            type="date"
+                            name="transactionDate"
+                            value={row.TransactionDate ?? ''}
+                            aria-label={`Data riga ${row.RowNumber}`}
+                          />
+                        </td>
+                        <td>
+                          <textarea
+                            name="description"
+                            maxlength="500"
+                            rows="3"
+                            aria-label={`Descrizione riga ${row.RowNumber}`}
+                          >{row.Description ?? ''}</textarea>
+                        </td>
+                        <td>
+                          <strong>{kindLabel(row)}</strong>
+                          {row.IsTransfer ? (
+                            <>
+                              <p>Uscita: {row.ExpenseAmount !== null ? currency.format(Number(row.ExpenseAmount)) : '—'}</p>
+                              <p>Entrata: {row.IncomeAmount !== null ? currency.format(Number(row.IncomeAmount)) : '—'}</p>
+                            </>
+                          ) : (
+                            <p>
+                              {currency.format(
+                                Number(row.ExpenseAmount ?? row.IncomeAmount ?? 0)
+                              )}
+                            </p>
+                          )}
+                        </td>
+                        <td>
+                          {row.IsTransfer ? (
+                            <>
+                              <p>Uscita: {row.ExpenseAccountName ?? '—'} · {row.ExpensePaymentMethodName ?? '—'}</p>
+                              <p>Entrata: {row.IncomeAccountName ?? '—'} · {row.IncomePaymentMethodName ?? '—'}</p>
+                            </>
+                          ) : row.ExpenseAmount !== null ? (
+                            <p>{row.ExpenseAccountName ?? '—'} · {row.ExpensePaymentMethodName ?? '—'}</p>
+                          ) : (
+                            <p>{row.IncomeAccountName ?? '—'} · {row.IncomePaymentMethodName ?? '—'}</p>
+                          )}
+                        </td>
+                        <td>
+                          {row.MacroCategory && row.CategoryName && row.SubcategoryName
+                            ? `${row.MacroCategory} › ${row.CategoryName} › ${row.SubcategoryName}`
+                            : '—'}
+                        </td>
+                        <td>
+                          <select
+                            name="rowStatus"
+                            aria-label={`Esito riga ${row.RowNumber}`}
+                          >
+                            {row.Status === 'NeedsReview' && (
+                              <option value="NeedsReview" selected>Da verificare</option>
+                            )}
+                            {includeable(row) && (
+                              <>
+                                <option value="Pending" selected={row.Status === 'Pending'}>
+                                  Includi
+                                </option>
+                                <option
+                                  value="DuplicateAccepted"
+                                  selected={row.Status === 'DuplicateAccepted'}
+                                >
+                                  Importa comunque
+                                </option>
+                              </>
+                            )}
+                            <option value="Excluded" selected={row.Status === 'Excluded'}>
+                              Escludi
+                            </option>
+                          </select>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div class="form-actions">
+                <button type="submit" name="action" value="save" class="secondary">
+                  Salva correzioni
+                </button>
+                <button
+                  type="submit"
+                  name="action"
+                  value="confirm"
+                  disabled={includedCount === 0 || unresolvedCount > 0}
+                >
+                  Conferma e registra {includedCount} righe
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div class="import-table-wrap">
+              <table class="import-table">
+                <thead>
+                  <tr>
+                    <th>Riga</th>
+                    <th>Data</th>
+                    <th>Descrizione</th>
+                    <th>Tipo e importi</th>
+                    <th>Conto e modalità</th>
+                    <th>Categoria</th>
+                    <th>Esito</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((row) => (
+                    <tr class:excluded={row.Status === 'Excluded'}>
+                      <td>
+                        {row.RowNumber}
+                        {row.ExpenseMovementId && <p>Mov. uscita #{row.ExpenseMovementId}</p>}
+                        {row.IncomeMovementId && <p>Mov. entrata #{row.IncomeMovementId}</p>}
+                      </td>
+                      <td>{row.TransactionDate ?? '—'}</td>
+                      <td>{row.Description ?? '—'}</td>
+                      <td>
+                        {kindLabel(row)}
+                        {row.IsTransfer
+                          ? ` · ${row.ExpenseAmount ?? '—'} / ${row.IncomeAmount ?? '—'}`
+                          : ` · ${row.ExpenseAmount ?? row.IncomeAmount ?? '—'}`}
+                      </td>
+                      <td>
+                        {row.IsTransfer
+                          ? `${row.ExpenseAccountName ?? '—'} → ${row.IncomeAccountName ?? '—'}`
+                          : row.ExpenseAmount !== null
+                            ? `${row.ExpenseAccountName ?? '—'} · ${row.ExpensePaymentMethodName ?? '—'}`
+                            : `${row.IncomeAccountName ?? '—'} · ${row.IncomePaymentMethodName ?? '—'}`}
+                      </td>
+                      <td>
+                        {row.MacroCategory && row.CategoryName && row.SubcategoryName
+                          ? `${row.MacroCategory} › ${row.CategoryName} › ${row.SubcategoryName}`
+                          : '—'}
+                      </td>
+                      <td>{row.Status === 'Imported' ? 'Importato' : row.Status === 'Excluded' ? 'Escluso' : row.Status}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      </main>
+    )}
+  </body>
+</html>

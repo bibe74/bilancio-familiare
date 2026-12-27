@@ -5,12 +5,19 @@ import { getDatabasePool } from '../lib/db';
 const pool = await getDatabasePool();
 const duplicateId = Astro.url.searchParams.get('duplicate') ?? '';
 const validDuplicateId = /^\d{1,19}$/.test(duplicateId);
+const spreadsheetDuplicateId =
+  Astro.url.searchParams.get('spreadsheetDuplicate') ?? '';
+const validSpreadsheetDuplicateId = /^\d{1,19}$/.test(
+  spreadsheetDuplicateId
+);
 const [
   accountsResult,
   importsResult,
   duplicateResult,
   excelAccountsResult,
-  reconciliationsResult
+  reconciliationsResult,
+  spreadsheetDuplicateResult,
+  spreadsheetImportsResult
 ] = await Promise.all([
   pool.request().query(`
     SELECT AccountId, Name, BankName
@@ -84,6 +91,36 @@ const [
       account.Name
     ORDER BY reconciliation.CreatedAtUtc DESC,
       reconciliation.ExcelReconciliationId DESC;
+  `),
+  validSpreadsheetDuplicateId
+    ? pool
+        .request()
+        .input('spreadsheetImportId', sql.BigInt, spreadsheetDuplicateId)
+        .query(`
+          SELECT SpreadsheetImportId, OriginalFileName
+          FROM dbo.SpreadsheetImports
+          WHERE SpreadsheetImportId = @spreadsheetImportId;
+        `)
+    : Promise.resolve({ recordset: [] }),
+  pool.request().query(`
+    SELECT TOP (30)
+      spreadsheetImport.SpreadsheetImportId,
+      spreadsheetImport.OriginalFileName,
+      spreadsheetImport.Status,
+      spreadsheetImport.CreatedAtUtc,
+      COUNT(spreadsheetRow.SpreadsheetImportRowId) AS SpreadsheetRowCount,
+      SUM(CASE WHEN spreadsheetRow.Status = 'Imported' THEN 1 ELSE 0 END) AS ImportedCount,
+      SUM(CASE WHEN spreadsheetRow.Status = 'Excluded' THEN 1 ELSE 0 END) AS ExcludedCount
+    FROM dbo.SpreadsheetImports AS spreadsheetImport
+    LEFT JOIN dbo.SpreadsheetImportRows AS spreadsheetRow
+      ON spreadsheetRow.SpreadsheetImportId = spreadsheetImport.SpreadsheetImportId
+    GROUP BY
+      spreadsheetImport.SpreadsheetImportId,
+      spreadsheetImport.OriginalFileName,
+      spreadsheetImport.Status,
+      spreadsheetImport.CreatedAtUtc
+    ORDER BY spreadsheetImport.CreatedAtUtc DESC,
+      spreadsheetImport.SpreadsheetImportId DESC;
   `)
 ]);
 const accounts = accountsResult.recordset;
@@ -91,6 +128,8 @@ const imports = importsResult.recordset;
 const duplicateImport = duplicateResult.recordset[0];
 const excelAccounts = excelAccountsResult.recordset;
 const reconciliations = reconciliationsResult.recordset;
+const spreadsheetDuplicateImport = spreadsheetDuplicateResult.recordset[0];
+const spreadsheetImports = spreadsheetImportsResult.recordset;
 const dateFormatter = new Intl.DateTimeFormat('it-IT', {
   dateStyle: 'medium',
   timeStyle: 'short'
@@ -130,7 +169,87 @@ const dateFormatter = new Intl.DateTimeFormat('it-IT', {
       </p>
     )}
 
+    {spreadsheetDuplicateId && (
+      <p class="notice" role="status">
+        Questo registro è già stato caricato; non è stato creato un secondo import.
+        {spreadsheetDuplicateImport && (
+          <> Apri <a href={`/spreadsheet-imports/${spreadsheetDuplicateImport.SpreadsheetImportId}`}>
+            {spreadsheetDuplicateImport.OriginalFileName}
+          </a> per controllarne l’esito.</>
+        )}
+      </p>
+    )}
+
     <main>
+      <section class="panel">
+        <h2>Importa registro Spese casa (.xlsx)</h2>
+        <p>
+          Importa il registro delle spese dalla cartella di lavoro con i fogli
+          <code>Log</code> e <code>Setup</code>. Conti, categorie e modalità di
+          pagamento vengono ricavati dal foglio <code>Setup</code>; i conti
+          mancanti vengono creati alla conferma.
+        </p>
+        <form
+          action="/api/spreadsheet-imports"
+          method="post"
+          enctype="multipart/form-data"
+          class="movement-form"
+        >
+          <label class="wide">
+            Cartella di lavoro Spese casa
+            <input
+              type="file"
+              name="file"
+              accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+              required
+            />
+          </label>
+          <p class="muted">
+            Sono supportati file .xlsx fino a 5 MB. Il file originale non viene
+            conservato; restano nel database le righe estratte e le correzioni.
+          </p>
+          <button type="submit">Esamina registro</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <h2>Registri Spese casa caricati</h2>
+        {spreadsheetImports.length === 0 ? (
+          <p>Non ci sono ancora registri caricati.</p>
+        ) : (
+          <div class="import-list">
+            {spreadsheetImports.map((item) => (
+              <article class="import-card">
+                <div>
+                  <h3>
+                    <a href={`/spreadsheet-imports/${item.SpreadsheetImportId}`}>
+                      {item.OriginalFileName}
+                    </a>
+                  </h3>
+                  <p>
+                    {item.SpreadsheetRowCount} righe
+                    {' · '}{dateFormatter.format(item.CreatedAtUtc)}
+                  </p>
+                  <p>
+                    {item.Status === 'PendingReview'
+                      ? 'In attesa di revisione'
+                      : `Confermata · ${item.ImportedCount} righe importate · ${item.ExcludedCount} escluse`}
+                  </p>
+                </div>
+                {item.Status === 'PendingReview' && (
+                  <a
+                    class="button-link"
+                    href={`/spreadsheet-imports/${item.SpreadsheetImportId}`}
+                  >
+                    Continua revisione
+                  </a>
+                )}
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+
       <section class="panel">
         <h2>Riconcilia dati da Excel (.xlsx)</h2>
         <p>
