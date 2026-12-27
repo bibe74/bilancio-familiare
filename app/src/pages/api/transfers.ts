@@ -2,6 +2,7 @@ import type { APIRoute } from 'astro';
 import sql from 'mssql';
 import { getDatabasePool } from '../../lib/db';
 import { isSameOriginRequest } from '../../lib/request-security';
+import { getTransferValidationError } from '../../../shared/payment-methods.mjs';
 
 const isUniqueViolation = (error: unknown) =>
   error instanceof sql.RequestError && [2601, 2627].includes(error.number);
@@ -74,10 +75,14 @@ export const POST: APIRoute = async ({ request, redirect }) => {
         .input('counterpartId', sql.BigInt, counterpartId)
         .query(`
           SELECT movement.MovementId, movement.Direction, movement.AccountId,
-                 account.CurrencyCode
+                 movement.PaymentMethodId,
+                 account.CurrencyCode,
+                 paymentMethod.AccountId AS PaymentMethodAccountId
           FROM dbo.Movements AS movement WITH (UPDLOCK, HOLDLOCK)
           INNER JOIN dbo.Accounts AS account
             ON account.AccountId = movement.AccountId
+          LEFT JOIN dbo.PaymentMethods AS paymentMethod
+            ON paymentMethod.PaymentMethodId = movement.PaymentMethodId
           WHERE movement.MovementId IN (@movementId, @counterpartId);
         `);
       if (movements.recordset.length !== 2) {
@@ -94,23 +99,23 @@ export const POST: APIRoute = async ({ request, redirect }) => {
             Direction: 'Income' | 'Expense';
             AccountId: number;
             CurrencyCode: string;
+            PaymentMethodId: number | null;
+            PaymentMethodAccountId: number | null;
           }) => [Number(movement.MovementId), movement]
         )
       );
       const first = selected.get(movementId);
       const second = selected.get(counterpartId);
-      if (
-        !first ||
-        !second ||
-        first.AccountId === second.AccountId ||
-        first.CurrencyCode !== second.CurrencyCode ||
-        first.Direction === second.Direction
-      ) {
+      if (!first || !second) {
         await transaction.rollback();
-        return new Response(
-          'A transfer needs opposite directions from different accounts in the same currency.',
-          { status: 400 }
-        );
+        return new Response('One or both movements were not found.', {
+          status: 404
+        });
+      }
+      const validationError = getTransferValidationError(first, second);
+      if (validationError) {
+        await transaction.rollback();
+        return new Response(validationError, { status: 400 });
       }
 
       const existing = await transaction

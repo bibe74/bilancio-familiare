@@ -79,12 +79,22 @@ export const POST: APIRoute = async ({ request, redirect }) => {
       .request()
       .input('paymentMethodId', sql.Int, paymentMethodId)
       .query(`
-        SELECT 1
+        SELECT AccountId
         FROM dbo.PaymentMethods
         WHERE PaymentMethodId = @paymentMethodId AND IsActive = 1;
       `);
     if (paymentMethodResult.recordset.length !== 1) {
       return new Response('Active payment method not found.', { status: 400 });
+    }
+    const referenceAccountId = paymentMethodResult.recordset[0].AccountId;
+    if (
+      referenceAccountId !== null &&
+      Number(referenceAccountId) !== accountId
+    ) {
+      return new Response(
+        'The payment method does not belong to the selected account.',
+        { status: 400 }
+      );
     }
   }
 

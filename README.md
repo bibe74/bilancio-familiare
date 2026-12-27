@@ -74,13 +74,23 @@ Esegui backup prima delle migrazioni e delle importazioni. Se il ripristino segn
 
 ## Uso del registro
 
+### Conti
+
+Nella pagina **Conti** puoi creare e modificare i conti familiari indicando nome, banca, valuta, saldo iniziale e uno o più intestatari (con l'intestatario principale). Il saldo iniziale è informativo e non modifica i totali di cassa, che restano basati sui movimenti. La valuta si può cambiare solo su un conto senza movimenti. Un conto può essere archiviato (non è più selezionabile per nuovi movimenti) e successivamente riattivato; movimenti e giroconti storici restano invariati.
+
+### Modalità di pagamento
+
+Nella pagina **Modalità di pagamento** puoi creare e modificare le modalità indicando il nome e il conto di riferimento (obbligatorio per le modalità create o modificate dalla pagina). Le modalità esistenti prive di conto di riferimento restano selezionabili sui movimenti finché non vengono modificate, ma nella pagina sono evidenziate come "Senza conto di riferimento". Una modalità può essere archiviata e riattivata; resta visibile sui movimenti storici. Il cambio del conto di riferimento non modifica i movimenti già registrati e viene rifiutato se renderebbe non valido un giroconto già collegato tra modalità dello stesso conto.
+
 Accedi alla pagina **Movimenti** per registrare una data, un conto, un'entrata o un'uscita, l'importo e la descrizione. L'elenco mostra i 100 movimenti più recenti; i totali in cima alla pagina comprendono invece tutti i movimenti registrati.
+
+Il selettore della modalità di pagamento propone solo le modalità attive il cui conto di riferimento è attivo o assente e si filtra in base al conto scelto. Se una modalità ha un conto di riferimento, il movimento deve essere registrato su quel conto.
 
 In **Categorie** puoi creare categorie di entrata o uscita. Una rinomina crea una nuova versione e archivia la precedente: le classificazioni storiche continuano a mostrare il nome originale. L'archiviazione non cancella i movimenti; una categoria archiviata può essere riattivata.
 
 Per classificare un movimento, apri **Modifica ripartizione** e aggiungi una o più quote. Ogni quota ha una categoria, un ambito e un importo; la persona è facoltativa per una quota condivisa. Il residuo è la differenza tra l'importo bancario e la somma delle quote: la classificazione risulta completa solo quando il residuo è zero. Un residuo positivo indica una parte ancora da classificare; uno negativo indica quote eccedenti.
 
-Per un giroconto, registra i due movimenti bancari e collegali dal modulo **Collega come giroconto**. Sono collegabili solo un'uscita e un'entrata di conti diversi nella stessa valuta. Il collegamento non cancella i movimenti: li esclude dai totali e può essere rimosso se errato.
+Per un giroconto, registra i due movimenti bancari e collegali dal modulo **Collega come giroconto**. Sono collegabili un'uscita e un'entrata di conti diversi nella stessa valuta oppure, sullo stesso conto, un'uscita e un'entrata con due modalità di pagamento diverse che fanno riferimento a quel conto (per esempio da Conto corrente Arancio a Conto Arancio sullo stesso conto ING Direct). Le etichette dei movimenti collegabili mostrano anche la modalità di pagamento. Il collegamento non cancella i movimenti: li esclude dai totali e può essere rimosso se errato.
 
 In **Anticipi** seleziona un'uscita per registrare la quota anticipata per una delle due nonne. Quando arriva un bonifico, distribuisci l'intero importo tra uno o più anticipi della stessa nonna; ogni quota riduce il residuo di quell'anticipo. Un rimborso parziale lascia visibile il saldo ancora da recuperare, separato per nonna.
 
@@ -100,7 +110,7 @@ Il PDF non viene conservato. I valori estratti e le correzioni rimangono nel dat
 
 Nella pagina **Importazioni** puoi caricare una cartella di lavoro `.xlsx` con i fogli `Log` e `Setup` (fino a 5 MB). Il foglio `Log` contiene le righe del registro con data, descrizione, modalità di pagamento, sottocategoria, categoria, macrocategoria e gli importi di uscita e di entrata; il foglio `Setup` contiene le tabelle di riferimento di conti, modalità di pagamento e gerarchia delle categorie. Il file originale non viene conservato.
 
-Per ogni riga con un solo importo viene proposto un movimento di uscita o di entrata; le righe con entrambi gli importi sono proposte come giroconti collegati. Conto, categoria foglia (creata se mancante, con ripartizione a importo pieno sull'ambito **Familiare**) e modalità di pagamento vengono ricavati da `Setup`. Alla conferma vengono creati anche i conti mancanti. Le righe con modalità/categoria non riconosciute, giroconti tra conti dello stesso istituto o possibili duplicati restano da verificare e devono essere escluse o risolte prima della conferma; caricare di nuovo lo stesso file non crea un secondo import.
+Per ogni riga con un solo importo viene proposto un movimento di uscita o di entrata; le righe con entrambi gli importi sono proposte come giroconti collegati. Categoria foglia (creata se mancante, con ripartizione a importo pieno sull'ambito **Familiare**) e modalità di pagamento vengono ricavate da `Setup`. Il conto è quello di riferimento della modalità di pagamento quando impostato e attivo in EUR, altrimenti viene ricavato da `Setup`; alla conferma vengono creati anche i conti mancanti. Un giroconto sullo stesso conto è accettato solo con due modalità di pagamento diverse riferite a quel conto. Le righe con modalità/categoria non riconosciute, giroconti sullo stesso conto non validi o possibili duplicati restano da verificare e devono essere escluse o risolte prima della conferma; caricare di nuovo lo stesso file non crea un secondo import.
 
 ### Riconciliazione Excel
 

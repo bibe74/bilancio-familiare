@@ -194,12 +194,10 @@ test('flags unresolved rows for review', async () => {
     (row) => row.description === 'Giroconto stesso istituto'
   );
   assert.ok(sameAccount);
-  assert.equal(sameAccount.status, 'NeedsReview');
-  assert.ok(
-    sameAccount.issues.includes(
-      'Giroconto tra conti dello stesso istituto non collegabile'
-    )
-  );
+  // The parser keeps same-account transfers pending; the upload validates
+  // that both payment methods are distinct and reference the shared account.
+  assert.equal(sameAccount.status, 'Pending');
+  assert.ok(!sameAccount.issues.includes('Giroconto tra conti dello stesso istituto non collegabile'));
 });
 
 test('rejects workbooks without Log, Setup, or expected headers', async () => {

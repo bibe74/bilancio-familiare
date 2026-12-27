@@ -1,0 +1,348 @@
+---
+import sql from 'mssql';
+import { getDatabasePool } from '../lib/db';
+
+const pool = await getDatabasePool();
+const [accountsResult, holdersResult, membersResult] = await Promise.all([
+  pool.request().query(`
+    SELECT AccountId, Name, BankName, CurrencyCode, OpeningBalance, IsActive
+    FROM dbo.Accounts
+    ORDER BY IsActive DESC, Name;
+  `),
+  pool.request().query(`
+    SELECT
+      holder.AccountId,
+      holder.MemberId,
+      holder.IsPrimaryHolder,
+      member.Name
+    FROM dbo.AccountHolders AS holder
+    INNER JOIN dbo.Members AS member
+      ON member.MemberId = holder.MemberId
+    ORDER BY holder.IsPrimaryHolder DESC, member.Name;
+  `),
+  pool.request().query(`
+    SELECT MemberId, Name
+    FROM dbo.Members
+    ORDER BY Name;
+  `)
+]);
+
+const accounts = accountsResult.recordset;
+const members = membersResult.recordset;
+const holdersByAccount = new Map<
+  number,
+  Array<{ MemberId: number; Name: string; IsPrimaryHolder: boolean }>
+>();
+for (const holder of holdersResult.recordset) {
+  const existing = holdersByAccount.get(holder.AccountId) ?? [];
+  existing.push(holder);
+  holdersByAccount.set(holder.AccountId, existing);
+}
+
+const formatAmount = (amount: number, currencyCode: string) => {
+  try {
+    return new Intl.NumberFormat('it-IT', {
+      style: 'currency',
+      currency: currencyCode.trim()
+    }).format(Number(amount));
+  } catch {
+    return `${Number(amount).toFixed(2)} ${currencyCode.trim()}`;
+  }
+};
+
+const successParam = Astro.url.searchParams.get('success');
+const successMessage =
+  successParam === 'created'
+    ? 'Conto creato.'
+    : successParam === 'updated'
+      ? 'Conto aggiornato.'
+      : null;
+---
+
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <link rel="stylesheet" href="/styles.css" />
+    <title>Conti · Bilancio familiare</title>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>Conti</h1>
+        <p>Gestisci i conti familiari, la valuta, il saldo iniziale e gli intestatari.</p>
+      </div>
+      <nav aria-label="Navigazione principale">
+        <a href="/">Movimenti</a>
+        <a href="/categories">Categorie</a>
+        <a href="/accounts">Conti</a>
+        <a href="/payment-methods">Modalità di pagamento</a>
+        <a href="/grandmas">Anticipi</a>
+        <a href="/imports">Importazioni</a>
+      </nav>
+    </header>
+
+    {successMessage && <p class="notice" role="status">{successMessage}</p>}
+
+    <main>
+      <section class="panel">
+        <h2>Nuovo conto</h2>
+        <form id="account-create-form" action="/api/accounts" method="post" class="category-form">
+          <input type="hidden" name="action" value="create" />
+          <label>
+            Nome
+            <input type="text" name="name" maxlength="120" required />
+          </label>
+          <label>
+            Banca
+            <input type="text" name="bankName" maxlength="80" required />
+          </label>
+          <label>
+            Valuta
+            <input
+              type="text"
+              name="currencyCode"
+              maxlength="3"
+              pattern="[A-Za-z]{3}"
+              value="EUR"
+              required
+            />
+          </label>
+          <label>
+            Saldo iniziale
+            <input
+              type="number"
+              name="openingBalance"
+              step="0.01"
+              inputmode="decimal"
+              value="0"
+              required
+            />
+          </label>
+          <fieldset class="wide holder-fieldset">
+            <legend>Intestatari</legend>
+            <div class="holder-options">
+              {members.map((member) => (
+                <label class="checkbox-label">
+                  <input
+                    type="checkbox"
+                    name="holderMemberIds"
+                    value={member.MemberId}
+                  />
+                  {member.Name}
+                </label>
+              ))}
+            </div>
+            <label>
+              Intestatario principale
+              <select name="primaryHolderMemberId" required>
+                <option value="">Seleziona un intestatario</option>
+                {members.map((member) => (
+                  <option value={member.MemberId}>{member.Name}</option>
+                ))}
+              </select>
+            </label>
+          </fieldset>
+          <button type="submit">Crea conto</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <h2>Conti registrati</h2>
+        <p class="muted">
+          Il saldo iniziale è informativo e non modifica i totali di cassa, che
+          restano basati sui movimenti registrati. La valuta si può cambiare solo
+          su un conto senza movimenti.
+        </p>
+        {accounts.length === 0 ? (
+          <p>Non ci sono ancora conti registrati.</p>
+        ) : (
+          <div class="category-list">
+            {accounts.map((account) => {
+              const holders = holdersByAccount.get(account.AccountId) ?? [];
+              const primaryHolder = holders.find(
+                (holder) => holder.IsPrimaryHolder
+              );
+              return (
+                <article class:list={{ category: true, inactive: !account.IsActive }}>
+                  <div>
+                    <h3>{account.Name}</h3>
+                    <p>
+                      {account.BankName}
+                      {' · '}{account.CurrencyCode.trim()}
+                      {' · '}Saldo iniziale {formatAmount(account.OpeningBalance, account.CurrencyCode)}
+                    </p>
+                    <p>
+                      Intestatari: {holders.length === 0
+                        ? 'nessuno'
+                        : holders
+                            .map((holder) =>
+                              holder.IsPrimaryHolder
+                                ? `${holder.Name} (principale)`
+                                : holder.Name
+                            )
+                            .join(', ')}
+                    </p>
+                    <p>{account.IsActive ? 'Attivo' : 'Archiviato'}</p>
+                  </div>
+                  <div class="category-actions">
+                    <details>
+                      <summary>Modifica conto</summary>
+                      <form action="/api/accounts" method="post" class="category-form account-edit-form">
+                        <input type="hidden" name="action" value="update" />
+                        <input
+                          type="hidden"
+                          name="accountId"
+                          value={account.AccountId}
+                        />
+                        <label>
+                          Nome
+                          <input
+                            type="text"
+                            name="name"
+                            maxlength="120"
+                            value={account.Name}
+                            required
+                          />
+                        </label>
+                        <label>
+                          Banca
+                          <input
+                            type="text"
+                            name="bankName"
+                            maxlength="80"
+                            value={account.BankName}
+                            required
+                          />
+                        </label>
+                        <label>
+                          Valuta
+                          <input
+                            type="text"
+                            name="currencyCode"
+                            maxlength="3"
+                            pattern="[A-Za-z]{3}"
+                            value={account.CurrencyCode.trim()}
+                            required
+                          />
+                        </label>
+                        <label>
+                          Saldo iniziale
+                          <input
+                            type="number"
+                            name="openingBalance"
+                            step="0.01"
+                            inputmode="decimal"
+                            value={Number(account.OpeningBalance)}
+                            required
+                          />
+                        </label>
+                        <fieldset class="wide holder-fieldset">
+                          <legend>Intestatari</legend>
+                          <div class="holder-options">
+                            {members.map((member) => (
+                              <label class="checkbox-label">
+                                <input
+                                  type="checkbox"
+                                  name="holderMemberIds"
+                                  value={member.MemberId}
+                                  checked={holders.some(
+                                    (holder) => holder.MemberId === member.MemberId
+                                  )}
+                                />
+                                {member.Name}
+                              </label>
+                            ))}
+                          </div>
+                          <label>
+                            Intestatario principale
+                            <select name="primaryHolderMemberId" required>
+                              <option value="">Seleziona un intestatario</option>
+                              {members.map((member) => (
+                                <option
+                                  value={member.MemberId}
+                                  selected={primaryHolder?.MemberId === member.MemberId}
+                                >
+                                  {member.Name}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        </fieldset>
+                        <button type="submit">Salva modifiche</button>
+                      </form>
+                    </details>
+                    {account.IsActive ? (
+                      <form action="/api/accounts" method="post">
+                        <input type="hidden" name="action" value="deactivate" />
+                        <input
+                          type="hidden"
+                          name="accountId"
+                          value={account.AccountId}
+                        />
+                        <button type="submit" class="danger">Archivia</button>
+                      </form>
+                    ) : (
+                      <form action="/api/accounts" method="post">
+                        <input type="hidden" name="action" value="activate" />
+                        <input
+                          type="hidden"
+                          name="accountId"
+                          value={account.AccountId}
+                        />
+                        <button type="submit" class="secondary">Riattiva</button>
+                      </form>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
+    </main>
+
+    <script>
+      for (const form of document.querySelectorAll('form.account-form, #account-create-form, .account-edit-form')) {
+        const checkboxes = [...form.querySelectorAll('[name="holderMemberIds"]')];
+        const primary = form.querySelector('[name="primaryHolderMemberId"]');
+        if (checkboxes.length === 0 || !primary) {
+          continue;
+        }
+        const syncPrimaryOptions = () => {
+          const selected = new Set(
+            checkboxes
+              .filter((checkbox) => checkbox.checked)
+              .map((checkbox) => checkbox.value)
+          );
+          for (const option of primary.options) {
+            if (option.value === '') {
+              continue;
+            }
+            const matches = selected.has(option.value);
+            option.hidden = !matches;
+            option.disabled = !matches;
+          }
+          if (primary.value && !selected.has(primary.value)) {
+            primary.value = '';
+          }
+          if (!primary.value && selected.size === 1) {
+            primary.value = [...selected][0];
+          }
+        };
+        for (const checkbox of checkboxes) {
+          checkbox.addEventListener('change', syncPrimaryOptions);
+        }
+        form.addEventListener('submit', (event) => {
+          if (!checkboxes.some((checkbox) => checkbox.checked)) {
+            event.preventDefault();
+            checkboxes[0].reportValidity();
+            alert('Seleziona almeno un intestatario.');
+          }
+        });
+        syncPrimaryOptions();
+      }
+    </script>
+  </body>
+</html>

@@ -1,0 +1,197 @@
+---
+import sql from 'mssql';
+import { getDatabasePool } from '../lib/db';
+
+const pool = await getDatabasePool();
+const [paymentMethodsResult, accountsResult] = await Promise.all([
+  pool.request().query(`
+    SELECT
+      paymentMethod.PaymentMethodId,
+      paymentMethod.Name,
+      paymentMethod.IsActive,
+      paymentMethod.AccountId,
+      account.Name AS AccountName,
+      account.IsActive AS AccountIsActive
+    FROM dbo.PaymentMethods AS paymentMethod
+    LEFT JOIN dbo.Accounts AS account
+      ON account.AccountId = paymentMethod.AccountId
+    ORDER BY paymentMethod.IsActive DESC, paymentMethod.Name;
+  `),
+  pool.request().query(`
+    SELECT AccountId, Name, CurrencyCode, IsActive
+    FROM dbo.Accounts
+    ORDER BY IsActive DESC, Name;
+  `)
+]);
+
+const paymentMethods = paymentMethodsResult.recordset;
+const accounts = accountsResult.recordset;
+const activeAccounts = accounts.filter((account) => account.IsActive);
+
+const successParam = Astro.url.searchParams.get('success');
+const successMessage =
+  successParam === 'created'
+    ? 'Modalità di pagamento creata.'
+    : successParam === 'updated'
+      ? 'Modalità di pagamento aggiornata.'
+      : null;
+---
+
+<!doctype html>
+<html lang="it">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width" />
+    <link rel="stylesheet" href="/styles.css" />
+    <title>Modalità di pagamento · Bilancio familiare</title>
+  </head>
+  <body>
+    <header>
+      <div>
+        <h1>Modalità di pagamento</h1>
+        <p>
+          Ogni modalità indica il conto di riferimento. Cambiare il conto di
+          riferimento non modifica i movimenti già registrati.
+        </p>
+      </div>
+      <nav aria-label="Navigazione principale">
+        <a href="/">Movimenti</a>
+        <a href="/categories">Categorie</a>
+        <a href="/accounts">Conti</a>
+        <a href="/payment-methods">Modalità di pagamento</a>
+        <a href="/grandmas">Anticipi</a>
+        <a href="/imports">Importazioni</a>
+      </nav>
+    </header>
+
+    {successMessage && <p class="notice" role="status">{successMessage}</p>}
+
+    <main>
+      <section class="panel">
+        <h2>Nuova modalità di pagamento</h2>
+        <form id="payment-method-create-form" action="/api/payment-methods" method="post" class="category-form">
+          <input type="hidden" name="action" value="create" />
+          <label>
+            Nome
+            <input type="text" name="name" maxlength="80" required />
+          </label>
+          <label>
+            Conto di riferimento
+            <select name="accountId" required>
+              <option value="">Seleziona un conto</option>
+              {activeAccounts.map((account) => (
+                <option value={account.AccountId}>
+                  {account.Name} · {account.CurrencyCode.trim()}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button type="submit">Crea modalità</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <h2>Modalità registrate</h2>
+        <p class="muted">
+          Le modalità senza conto di riferimento provengono dai dati esistenti:
+          restano utilizzabili sui movimenti, ma per modificarle occorre
+          assegnare un conto attivo.
+        </p>
+        {paymentMethods.length === 0 ? (
+          <p>Non ci sono ancora modalità di pagamento.</p>
+        ) : (
+          <div class="category-list">
+            {paymentMethods.map((paymentMethod) => (
+              <article
+                class:list={{
+                  category: true,
+                  inactive: !paymentMethod.IsActive
+                }}
+              >
+                <div>
+                  <h3>{paymentMethod.Name}</h3>
+                  <p>
+                    {paymentMethod.AccountId === null ? (
+                      <span class="duplicate-warning">
+                        Senza conto di riferimento
+                      </span>
+                    ) : (
+                      <>
+                        Conto di riferimento: {paymentMethod.AccountName}
+                        {!paymentMethod.AccountIsActive && ' (archiviato)'}
+                      </>
+                    )}
+                  </p>
+                  <p>{paymentMethod.IsActive ? 'Attiva' : 'Archiviata'}</p>
+                </div>
+                <div class="category-actions">
+                  <details>
+                    <summary>Modifica modalità</summary>
+                    <form action="/api/payment-methods" method="post" class="category-form">
+                      <input type="hidden" name="action" value="update" />
+                      <input
+                        type="hidden"
+                        name="paymentMethodId"
+                        value={paymentMethod.PaymentMethodId}
+                      />
+                      <label>
+                        Nome
+                        <input
+                          type="text"
+                          name="name"
+                          maxlength="80"
+                          value={paymentMethod.Name}
+                          required
+                        />
+                      </label>
+                      <label>
+                        Conto di riferimento
+                        <select name="accountId" required>
+                          <option value="">Seleziona un conto</option>
+                          {activeAccounts.map((account) => (
+                            <option
+                              value={account.AccountId}
+                              selected={
+                                account.AccountId === paymentMethod.AccountId
+                              }
+                            >
+                              {account.Name} · {account.CurrencyCode.trim()}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <button type="submit" class="secondary">
+                        Salva modifiche
+                      </button>
+                    </form>
+                  </details>
+                  {paymentMethod.IsActive ? (
+                    <form action="/api/payment-methods" method="post">
+                      <input type="hidden" name="action" value="deactivate" />
+                      <input
+                        type="hidden"
+                        name="paymentMethodId"
+                        value={paymentMethod.PaymentMethodId}
+                      />
+                      <button type="submit" class="danger">Archivia</button>
+                    </form>
+                  ) : (
+                    <form action="/api/payment-methods" method="post">
+                      <input type="hidden" name="action" value="activate" />
+                      <input
+                        type="hidden"
+                        name="paymentMethodId"
+                        value={paymentMethod.PaymentMethodId}
+                      />
+                      <button type="submit" class="secondary">Riattiva</button>
+                    </form>
+                  )}
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </section>
+    </main>
+  </body>
+</html>

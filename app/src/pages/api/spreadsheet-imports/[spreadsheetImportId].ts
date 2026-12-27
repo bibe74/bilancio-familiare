@@ -2,6 +2,7 @@ import type { APIRoute } from 'astro';
 import sql from 'mssql';
 import { getDatabasePool } from '../../../lib/db';
 import { isSameOriginRequest } from '../../../lib/request-security';
+import { getTransferValidationError } from '../../../../shared/payment-methods.mjs';
 
 const maximumBigInt = 9223372036854775807n;
 const formFields = [
@@ -298,7 +299,7 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
       FROM dbo.Accounts WITH (UPDLOCK, HOLDLOCK);
     `);
     const paymentMethodsResult = await transaction.request().query(`
-      SELECT PaymentMethodId
+      SELECT PaymentMethodId, AccountId
       FROM dbo.PaymentMethods WITH (UPDLOCK, HOLDLOCK)
       WHERE IsActive = 1;
     `);
@@ -307,6 +308,10 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
       FROM dbo.Categories WITH (UPDLOCK, HOLDLOCK);
     `);
 
+    const activeEurAccountsById = new Map<
+      number,
+      { AccountId: number; Name: string }
+    >();
     const accountsByName = new Map<string, number>();
     const accountsByBank = new Map<string, number>();
     for (const account of accountsResult.recordset as Array<{
@@ -319,10 +324,15 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
       if (!account.IsActive || account.CurrencyCode !== 'EUR') {
         continue;
       }
-      accountsByName.set(normalize(account.Name), account.AccountId);
+      const accountId = Number(account.AccountId);
+      activeEurAccountsById.set(accountId, {
+        AccountId: accountId,
+        Name: account.Name
+      });
+      accountsByName.set(normalize(account.Name), accountId);
       const bankKey = normalize(account.BankName);
       if (!accountsByBank.has(bankKey)) {
-        accountsByBank.set(bankKey, account.AccountId);
+        accountsByBank.set(bankKey, accountId);
       }
     }
     const resolveAccountId = (accountName: string | null) => {
@@ -353,11 +363,53 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
       return accountId;
     };
 
-    const activePaymentMethodIds = new Set(
-      (
-        paymentMethodsResult.recordset as Array<{ PaymentMethodId: number }>
-      ).map((paymentMethod) => paymentMethod.PaymentMethodId)
-    );
+    const activePaymentMethods = new Map<
+      number,
+      { PaymentMethodId: number; AccountId: number | null }
+    >();
+    for (const paymentMethod of paymentMethodsResult.recordset as Array<{
+      PaymentMethodId: number;
+      AccountId: number | null;
+    }>) {
+      activePaymentMethods.set(Number(paymentMethod.PaymentMethodId), {
+        PaymentMethodId: Number(paymentMethod.PaymentMethodId),
+        AccountId:
+          paymentMethod.AccountId === null
+            ? null
+            : Number(paymentMethod.AccountId)
+      });
+    }
+    const activePaymentMethodIds = new Set(activePaymentMethods.keys());
+    const resolveEffectiveAccountId = (
+      paymentMethodId: number | null,
+      stagedAccountName: string | null
+    ) => {
+      const paymentMethod =
+        paymentMethodId === null
+          ? undefined
+          : activePaymentMethods.get(Number(paymentMethodId));
+      if (paymentMethod?.AccountId != null) {
+        const referenced = activeEurAccountsById.get(paymentMethod.AccountId);
+        if (referenced) {
+          return referenced.AccountId;
+        }
+      }
+      return resolveAccountId(stagedAccountName);
+    };
+    const resolveCurrentLegAccount = async (
+      paymentMethodId: number | null,
+      stagedAccountName: string | null
+    ) => {
+      const paymentMethod =
+        paymentMethodId === null
+          ? undefined
+          : activePaymentMethods.get(Number(paymentMethodId));
+      if (paymentMethod?.AccountId != null) {
+        const referenced = activeEurAccountsById.get(paymentMethod.AccountId);
+        return referenced ? { accountId: referenced.AccountId } : null;
+      }
+      return { accountId: await ensureAccountId(stagedAccountName ?? '') };
+    };
 
     const categoryKey = (
       direction: string,
@@ -463,7 +515,8 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
         }
         const databaseRow = databaseRows[index];
         if (databaseRow.IsTransfer) {
-          const expenseAccountId = resolveAccountId(
+          const expenseAccountId = resolveEffectiveAccountId(
+            databaseRow.ExpensePaymentMethodId,
             databaseRow.ExpenseAccountName
           );
           if (
@@ -478,7 +531,8 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
               amount: databaseRow.ExpenseAmount
             });
           }
-          const incomeAccountId = resolveAccountId(
+          const incomeAccountId = resolveEffectiveAccountId(
+            databaseRow.IncomePaymentMethodId,
             databaseRow.IncomeAccountName
           );
           if (incomeAccountId !== null && databaseRow.IncomeAmount !== null) {
@@ -491,7 +545,10 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
             });
           }
         } else if (databaseRow.ExpenseAmount !== null) {
-          const accountId = resolveAccountId(databaseRow.ExpenseAccountName);
+          const accountId = resolveEffectiveAccountId(
+            databaseRow.ExpensePaymentMethodId,
+            databaseRow.ExpenseAccountName
+          );
           if (accountId !== null) {
             candidates.push({
               rowIndex: index,
@@ -502,7 +559,10 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
             });
           }
         } else if (databaseRow.IncomeAmount !== null) {
-          const accountId = resolveAccountId(databaseRow.IncomeAccountName);
+          const accountId = resolveEffectiveAccountId(
+            databaseRow.IncomePaymentMethodId,
+            databaseRow.IncomeAccountName
+          );
           if (accountId !== null) {
             candidates.push({
               rowIndex: index,
@@ -696,12 +756,27 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
         });
       }
 
-      const expenseAccountId = hasExpense
-        ? await ensureAccountId(databaseRow.ExpenseAccountName ?? '')
+      const expenseAccount = hasExpense
+        ? await resolveCurrentLegAccount(
+            databaseRow.ExpensePaymentMethodId,
+            databaseRow.ExpenseAccountName
+          )
         : null;
-      const incomeAccountId = hasIncome
-        ? await ensureAccountId(databaseRow.IncomeAccountName ?? '')
+      const incomeAccount = hasIncome
+        ? await resolveCurrentLegAccount(
+            databaseRow.IncomePaymentMethodId,
+            databaseRow.IncomeAccountName
+          )
         : null;
+      if ((hasExpense && !expenseAccount) || (hasIncome && !incomeAccount)) {
+        await transaction.rollback();
+        return new Response(
+          'A payment method reference account is no longer active or in EUR.',
+          { status: 409 }
+        );
+      }
+      const expenseAccountId = expenseAccount?.accountId ?? null;
+      const incomeAccountId = incomeAccount?.accountId ?? null;
       if (databaseRow.IsTransfer) {
         if (expenseAccountId === null || incomeAccountId === null) {
           await transaction.rollback();
@@ -709,12 +784,37 @@ export const POST: APIRoute = async ({ request, params, redirect }) => {
             status: 409
           });
         }
-        if (expenseAccountId === incomeAccountId) {
+        const expenseMethod =
+          databaseRow.ExpensePaymentMethodId === null
+            ? undefined
+            : activePaymentMethods.get(
+                Number(databaseRow.ExpensePaymentMethodId)
+              );
+        const incomeMethod =
+          databaseRow.IncomePaymentMethodId === null
+            ? undefined
+            : activePaymentMethods.get(
+                Number(databaseRow.IncomePaymentMethodId)
+              );
+        const transferError = getTransferValidationError(
+          {
+            AccountId: expenseAccountId,
+            CurrencyCode: 'EUR',
+            Direction: 'Expense',
+            PaymentMethodId: databaseRow.ExpensePaymentMethodId,
+            PaymentMethodAccountId: expenseMethod?.AccountId ?? null
+          },
+          {
+            AccountId: incomeAccountId,
+            CurrencyCode: 'EUR',
+            Direction: 'Income',
+            PaymentMethodId: databaseRow.IncomePaymentMethodId,
+            PaymentMethodAccountId: incomeMethod?.AccountId ?? null
+          }
+        );
+        if (transferError) {
           await transaction.rollback();
-          return new Response(
-            'A transfer cannot link movements on the same account.',
-            { status: 409 }
-          );
+          return new Response(transferError, { status: 409 });
         }
       }
 

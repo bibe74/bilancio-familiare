@@ -2,6 +2,7 @@
 import sql from 'mssql';
 import { getDatabasePool } from '../lib/db';
 import { flattenCategoryTree } from '../../shared/categories.mjs';
+import { getTransferValidationError } from '../../shared/payment-methods.mjs';
 
 const username = Astro.locals.user?.username ?? '';
 const pool = await getDatabasePool();
@@ -62,10 +63,16 @@ const [
       ORDER BY Direction, IsActive DESC, Name;
     `),
     pool.request().query(`
-      SELECT PaymentMethodId, Name
-      FROM dbo.PaymentMethods
-      WHERE IsActive = 1
-      ORDER BY Name;
+      SELECT
+        paymentMethod.PaymentMethodId,
+        paymentMethod.Name,
+        paymentMethod.AccountId
+      FROM dbo.PaymentMethods AS paymentMethod
+      LEFT JOIN dbo.Accounts AS account
+        ON account.AccountId = paymentMethod.AccountId
+      WHERE paymentMethod.IsActive = 1
+        AND (paymentMethod.AccountId IS NULL OR account.IsActive = 1)
+      ORDER BY paymentMethod.Name;
     `),
     pool.request().query(`
       SELECT MemberId, Name
@@ -93,6 +100,7 @@ const [
         movement.Description,
         movement.PaymentMethodId,
         paymentMethod.Name AS PaymentMethodName,
+        paymentMethod.AccountId AS PaymentMethodAccountId,
         account.Name AS AccountName,
         account.CurrencyCode,
         status.AllocatedAmount,
@@ -142,18 +150,24 @@ const [
         expense.MovementId AS ExpenseMovementId,
         expense.Description AS ExpenseDescription,
         expenseAccount.Name AS ExpenseAccountName,
+        expensePaymentMethod.Name AS ExpensePaymentMethodName,
         income.MovementId AS IncomeMovementId,
         income.Description AS IncomeDescription,
-        incomeAccount.Name AS IncomeAccountName
+        incomeAccount.Name AS IncomeAccountName,
+        incomePaymentMethod.Name AS IncomePaymentMethodName
       FROM dbo.InternalTransfers AS transfer
       INNER JOIN dbo.Movements AS expense
         ON expense.MovementId = transfer.ExpenseMovementId
       INNER JOIN dbo.Accounts AS expenseAccount
         ON expenseAccount.AccountId = expense.AccountId
+      LEFT JOIN dbo.PaymentMethods AS expensePaymentMethod
+        ON expensePaymentMethod.PaymentMethodId = expense.PaymentMethodId
       INNER JOIN dbo.Movements AS income
         ON income.MovementId = transfer.IncomeMovementId
       INNER JOIN dbo.Accounts AS incomeAccount
-        ON incomeAccount.AccountId = income.AccountId;
+        ON incomeAccount.AccountId = income.AccountId
+      LEFT JOIN dbo.PaymentMethods AS incomePaymentMethod
+        ON incomePaymentMethod.PaymentMethodId = income.PaymentMethodId;
     `)
   ]);
 
@@ -179,16 +193,30 @@ const members = membersResult.recordset;
 const scopes = scopesResult.recordset;
 const movements = movementsResult.recordset;
 const transfersByMovement = new Map();
+const transferLabel = (
+  description: string,
+  accountName: string,
+  paymentMethodName: string | null
+) =>
+  [description, accountName, paymentMethodName].filter(Boolean).join(' · ');
 for (const transfer of transfersResult.recordset) {
   transfersByMovement.set(transfer.ExpenseMovementId, {
     transferId: transfer.TransferId,
     counterpartId: transfer.IncomeMovementId,
-    counterpartLabel: `${transfer.IncomeDescription} · ${transfer.IncomeAccountName}`
+    counterpartLabel: transferLabel(
+      transfer.IncomeDescription,
+      transfer.IncomeAccountName,
+      transfer.IncomePaymentMethodName
+    )
   });
   transfersByMovement.set(transfer.IncomeMovementId, {
     transferId: transfer.TransferId,
     counterpartId: transfer.ExpenseMovementId,
-    counterpartLabel: `${transfer.ExpenseDescription} · ${transfer.ExpenseAccountName}`
+    counterpartLabel: transferLabel(
+      transfer.ExpenseDescription,
+      transfer.ExpenseAccountName,
+      transfer.ExpensePaymentMethodName
+    )
   });
 }
 const allocationsByMovement = new Map<
@@ -236,6 +264,8 @@ const successMessage =
       <nav aria-label="Navigazione principale">
         <a href="/">Movimenti</a>
         <a href="/categories">Categorie</a>
+        <a href="/accounts">Conti</a>
+        <a href="/payment-methods">Modalità di pagamento</a>
         <a href="/grandmas">Anticipi</a>
         <a href="/imports">Importazioni</a>
         <form action="/api/auth/logout" method="post">
@@ -282,7 +312,7 @@ const successMessage =
         <form action="/api/movements" method="post" class="movement-form">
           <label>
             Conto
-            <select name="accountId" required>
+            <select id="movement-account" name="accountId" required>
               <option value="">Seleziona un conto</option>
               {accounts.map((account) => (
                 <option value={account.AccountId}>{account.Name}</option>
@@ -322,10 +352,15 @@ const successMessage =
           </label>
           <label>
             Modalità di pagamento
-            <select name="paymentMethodId">
+            <select id="movement-payment-method" name="paymentMethodId">
               <option value="">Non specificata</option>
               {paymentMethods.map((method) => (
-                <option value={method.PaymentMethodId}>{method.Name}</option>
+                <option
+                  value={method.PaymentMethodId}
+                  data-account-id={method.AccountId ?? ''}
+                >
+                  {method.Name}
+                </option>
               ))}
             </select>
           </label>
@@ -361,10 +396,8 @@ const successMessage =
               const transferCandidates = movements.filter(
                 (candidate) =>
                   candidate.MovementId !== movement.MovementId &&
-                  candidate.Direction !== movement.Direction &&
-                  candidate.AccountId !== movement.AccountId &&
-                  candidate.CurrencyCode === movement.CurrencyCode &&
-                  !transfersByMovement.has(candidate.MovementId)
+                  !transfersByMovement.has(candidate.MovementId) &&
+                  getTransferValidationError(movement, candidate) === null
               );
               const statusLabel = movement.IsFullyAllocated
                 ? 'Ripartizione completa'
@@ -422,8 +455,7 @@ const successMessage =
                           <option value="">Seleziona l'altro movimento</option>
                           {transferCandidates.map((candidate) => (
                             <option value={candidate.MovementId}>
-                              {candidate.Description} · {candidate.AccountName} ·
-                              {' '}{currency.format(Number(candidate.Amount))}
+                              {`${candidate.Description} · ${candidate.AccountName}${candidate.PaymentMethodName ? ` · ${candidate.PaymentMethodName}` : ''} · ${currency.format(Number(candidate.Amount))}`}
                             </option>
                           ))}
                         </select>
@@ -583,6 +615,37 @@ const successMessage =
     </main>
 
     <script>
+      const accountSelect = document.getElementById('movement-account');
+      const paymentMethodSelect = document.getElementById('movement-payment-method');
+      if (
+        accountSelect instanceof HTMLSelectElement &&
+        paymentMethodSelect instanceof HTMLSelectElement
+      ) {
+        const filterPaymentMethods = () => {
+          const selectedAccountId = accountSelect.value;
+          for (const option of paymentMethodSelect.options) {
+            if (option.value === '') {
+              continue;
+            }
+            const referenceAccountId = option.dataset.accountId ?? '';
+            const compatible =
+              selectedAccountId === '' ||
+              referenceAccountId === '' ||
+              referenceAccountId === selectedAccountId;
+            option.hidden = !compatible;
+            option.disabled = !compatible;
+          }
+          if (
+            paymentMethodSelect.selectedOptions[0]?.disabled &&
+            paymentMethodSelect.value !== ''
+          ) {
+            paymentMethodSelect.value = '';
+          }
+        };
+        accountSelect.addEventListener('change', filterPaymentMethods);
+        filterPaymentMethods();
+      }
+
       document.querySelectorAll<HTMLButtonElement>('[data-add-allocation]').forEach((button) => {
         button.addEventListener('click', () => {
           const form = button.closest('form');

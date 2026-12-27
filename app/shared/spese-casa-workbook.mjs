@@ -399,16 +399,6 @@ export const parseSpeseCasaWorkbook = async (buffer) => {
       issues.push('Categoria ambigua nel foglio Setup');
     }
 
-    if (
-      isTransfer &&
-      expenseMode?.accountName &&
-      incomeMode?.accountName &&
-      normalize(expenseMode.accountName) ===
-        normalize(incomeMode.accountName)
-    ) {
-      issues.push('Giroconto tra conti dello stesso istituto non collegabile');
-    }
-
     const originalValues = {
       date: displayValue(rawDate),
       valueDate: displayValue(rawValueDate),

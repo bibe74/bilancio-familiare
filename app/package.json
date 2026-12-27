@@ -19,7 +19,8 @@
     "test:grandmas": "node scripts/grandma-smoke.mjs",
     "test:statement-import": "node scripts/statement-import-smoke.mjs",
     "test:excel-reconciliation": "node scripts/excel-reconciliation-smoke.mjs",
-    "test:spreadsheet-import": "node scripts/spreadsheet-import-smoke.mjs"
+    "test:spreadsheet-import": "node scripts/spreadsheet-import-smoke.mjs",
+    "test:reference-data": "node scripts/reference-data-smoke.mjs"
   },
   "dependencies": {
     "@astrojs/node": "^11.2.2",

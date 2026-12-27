@@ -41,12 +41,19 @@ const macroExcl = `MacroExcl ${suffix}`;
 const catExcl = `CatExcl ${suffix}`;
 const subExcl = `SubExcl ${suffix}`;
 
+const smokeAccountName = `Spese casa conto ${suffix}`;
+const smokeMethodAName = `Spese casa metodo A ${suffix}`;
+const smokeMethodBName = `Spese casa metodo B ${suffix}`;
 const descriptions = {
   expense: `Spesa test ${suffix}`,
   income: `Entrata test ${suffix}`,
   transfer: `Giroconto test ${suffix}`,
+  sameAccountTransfer: `Giroconto stesso conto test ${suffix}`,
+  invalidSameAccountTransfer: `Giroconto stesso conto non valido ${suffix}`,
   excluded: `Da escludere ${suffix}`
 };
+let smokeAccountId = null;
+const smokePaymentMethodIds = [];
 
 let cookie;
 const importIds = [];
@@ -80,6 +87,11 @@ const addSetup = (workbook) => {
   addRow({ 1: 'CON', 2: 'Contanti' });
   addRow({ 4: 'CDA', 5: 'Carta di debito ING Alberto', 6: 'ING', 7: 'ING Direct' });
   addRow({ 4: 'CON', 5: 'Contanti', 6: 'CON', 7: 'Contanti' });
+  if (smokeAccountId !== null) {
+    addRow({ 1: 'SMK', 2: smokeAccountName });
+    addRow({ 4: 'SMA', 5: smokeMethodAName, 6: 'SMK', 7: smokeAccountName });
+    addRow({ 4: 'SMB', 5: smokeMethodBName, 6: 'SMK', 7: smokeAccountName });
+  }
   addRow({ 9: subExp, 10: catExp, 11: macroExp });
   addRow({ 9: subInc, 10: catInc, 11: macroInc });
   addRow({ 9: subGiro, 10: catGiro, 11: macroGiro });
@@ -135,6 +147,23 @@ const addLog = (workbook) => {
     12: 55.55,
     13: 55.55
   });
+  if (smokeAccountId !== null) {
+    addRow({
+      1: date(30),
+      2: date(30),
+      3: descriptions.sameAccountTransfer,
+      4: 77.77,
+      5: 'SMA',
+      6: smokeMethodAName,
+      7: 'SMB',
+      8: smokeMethodBName,
+      9: subGiro,
+      10: catGiro,
+      11: macroGiro,
+      12: 77.77,
+      13: 77.77
+    });
+  }
   addRow({
     1: date(31),
     2: date(31),
@@ -181,6 +210,48 @@ try {
     .find((value) => value.startsWith('bilancio_session='));
   assert.ok(sessionCookie);
   cookie = sessionCookie.split(';', 1)[0];
+
+  const member = await pool
+    .request()
+    .query('SELECT TOP (1) MemberId FROM dbo.Members ORDER BY MemberId;');
+  const memberId = member.recordset[0].MemberId;
+  const accountResponse = await postForm(
+    `${baseUrl}/api/accounts`,
+    new URLSearchParams({
+      action: 'create',
+      name: smokeAccountName,
+      bankName: 'Banca smoke',
+      currencyCode: 'EUR',
+      openingBalance: '0',
+      holderMemberIds: String(memberId),
+      primaryHolderMemberId: String(memberId)
+    })
+  );
+  assert.equal(accountResponse.status, 303, await accountResponse.text());
+  const smokeAccountResult = await pool
+    .request()
+    .input('name', sql.NVarChar(120), smokeAccountName)
+    .query('SELECT AccountId FROM dbo.Accounts WHERE Name = @name;');
+  smokeAccountId = smokeAccountResult.recordset[0]?.AccountId;
+  assert.ok(smokeAccountId);
+  for (const methodName of [smokeMethodAName, smokeMethodBName]) {
+    const methodResponse = await postForm(
+      `${baseUrl}/api/payment-methods`,
+      new URLSearchParams({
+        action: 'create',
+        name: methodName,
+        accountId: String(smokeAccountId)
+      })
+    );
+    assert.equal(methodResponse.status, 303, await methodResponse.text());
+    const methodResult = await pool
+      .request()
+      .input('name', sql.NVarChar(80), methodName)
+      .query(
+        'SELECT PaymentMethodId FROM dbo.PaymentMethods WHERE Name = @name;'
+      );
+    smokePaymentMethodIds.push(methodResult.recordset[0].PaymentMethodId);
+  }
 
   const workbookBytes = await buildWorkbook();
   const fileName = `spese-casa-${suffix}.xlsx`;
@@ -258,10 +329,16 @@ try {
       WHERE SpreadsheetImportId = @spreadsheetImportId
       ORDER BY RowNumber;
     `);
-  assert.equal(rowsResult.recordset.length, 4);
+  assert.equal(rowsResult.recordset.length, 5);
   for (const row of rowsResult.recordset) {
     assert.equal(row.Status, 'Pending', row.ReviewMessage ?? '');
   }
+  const stagedSameAccountRow = rowsResult.recordset.find(
+    (row) => row.Description === descriptions.sameAccountTransfer
+  );
+  assert.ok(stagedSameAccountRow);
+  assert.equal(stagedSameAccountRow.ExpenseAccountName, smokeAccountName);
+  assert.equal(stagedSameAccountRow.IncomeAccountName, smokeAccountName);
 
   const reviewForm = new FormData();
   reviewForm.append('action', 'confirm');
@@ -297,7 +374,7 @@ try {
       WHERE statementImport.SpreadsheetImportId = @spreadsheetImportId
       ORDER BY rowRow.RowNumber;
     `);
-  assert.equal(confirmedResult.recordset.length, 4);
+  assert.equal(confirmedResult.recordset.length, 5);
   assert.equal(confirmedResult.recordset[0].ImportStatus, 'Confirmed');
   const byDescription = new Map(
     confirmedResult.recordset.map((row) => [row.Description, row])
@@ -305,6 +382,9 @@ try {
   const expenseRow = byDescription.get(descriptions.expense);
   const incomeRow = byDescription.get(descriptions.income);
   const transferRow = byDescription.get(descriptions.transfer);
+  const sameAccountTransferRow = byDescription.get(
+    descriptions.sameAccountTransfer
+  );
   const excludedRow = byDescription.get(descriptions.excluded);
   assert.ok(expenseRow.ExpenseMovementId);
   assert.equal(expenseRow.IncomeMovementId, null);
@@ -312,6 +392,8 @@ try {
   assert.equal(incomeRow.ExpenseMovementId, null);
   assert.ok(transferRow.ExpenseMovementId);
   assert.ok(transferRow.IncomeMovementId);
+  assert.ok(sameAccountTransferRow.ExpenseMovementId);
+  assert.ok(sameAccountTransferRow.IncomeMovementId);
   assert.equal(excludedRow.RowStatus, 'Excluded');
   assert.equal(excludedRow.ExpenseMovementId, null);
   assert.equal(excludedRow.IncomeMovementId, null);
@@ -343,7 +425,7 @@ try {
         ON category.CategoryId = allocation.CategoryId
       WHERE rowRow.SpreadsheetImportId = @spreadsheetImportId;
     `);
-  assert.equal(movementResult.recordset.length, 4);
+  assert.equal(movementResult.recordset.length, 6);
   for (const movement of movementResult.recordset) {
     assert.ok(movement.CategoryId, `Movement ${movement.MovementId} has no allocation`);
     assert.ok(movement.ScopeId, `Movement ${movement.MovementId} has no scope`);
@@ -361,6 +443,14 @@ try {
   );
   assert.equal(incomeMovement.Amount, '234.56');
   assert.equal(incomeMovement.AccountName, 'Contanti');
+
+  const sameAccountMovements = movementResult.recordset.filter(
+    (movement) => movement.Description === descriptions.sameAccountTransfer
+  );
+  assert.equal(sameAccountMovements.length, 2);
+  for (const movement of sameAccountMovements) {
+    assert.equal(movement.AccountName, smokeAccountName);
+  }
 
   const transferCheck = await pool
     .request()
@@ -385,7 +475,7 @@ try {
        AND rowRow.IncomeMovementId = transfer.IncomeMovementId
       WHERE rowRow.SpreadsheetImportId = @spreadsheetImportId;
     `);
-  assert.equal(transferCheck.recordset[0].TransferCount, 1);
+  assert.equal(transferCheck.recordset[0].TransferCount, 2);
   assert.equal(transferCheck.recordset[0].BudgetCount, 0);
 
   const duplicateWorkbook = new ExcelJS.Workbook();
@@ -468,6 +558,109 @@ try {
   );
   assert.equal(pendingDuplicate.status, 409);
 
+  const invalidSameAccountWorkbook = new ExcelJS.Workbook();
+  addSetup(invalidSameAccountWorkbook);
+  const invalidSameAccountLog =
+    invalidSameAccountWorkbook.addWorksheet('Log');
+  invalidSameAccountLog.addRow(SPESE_CASA_LOG_HEADERS);
+  const invalidSameAccountRow = invalidSameAccountLog.addRow([]);
+  invalidSameAccountRow.getCell(1).value = new Date(Date.UTC(2099, 11, 30));
+  invalidSameAccountRow.getCell(2).value = new Date(Date.UTC(2099, 11, 30));
+  invalidSameAccountRow.getCell(3).value =
+    descriptions.invalidSameAccountTransfer;
+  invalidSameAccountRow.getCell(4).value = 66.66;
+  invalidSameAccountRow.getCell(5).value = 'SMA';
+  invalidSameAccountRow.getCell(6).value = smokeMethodAName;
+  invalidSameAccountRow.getCell(7).value = 'SMA';
+  invalidSameAccountRow.getCell(8).value = smokeMethodAName;
+  invalidSameAccountRow.getCell(9).value = subGiro;
+  invalidSameAccountRow.getCell(10).value = catGiro;
+  invalidSameAccountRow.getCell(11).value = macroGiro;
+  invalidSameAccountRow.getCell(12).value = 66.66;
+  invalidSameAccountRow.getCell(13).value = 66.66;
+  const invalidSameAccountForm = new FormData();
+  invalidSameAccountForm.append(
+    'file',
+    new Blob(
+      [new Uint8Array(await invalidSameAccountWorkbook.xlsx.writeBuffer())],
+      {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      }
+    ),
+    `invalid-same-account-${suffix}.xlsx`
+  );
+  const invalidSameAccountUpload = await postForm(
+    `${baseUrl}/api/spreadsheet-imports`,
+    invalidSameAccountForm
+  );
+  assert.equal(invalidSameAccountUpload.status, 303);
+  const invalidSameAccountPath = new URL(
+    invalidSameAccountUpload.headers.get('location'),
+    baseUrl
+  ).pathname;
+  const invalidSameAccountImportId = invalidSameAccountPath
+    .split('/')
+    .at(-1);
+  assert.match(invalidSameAccountImportId, /^\d+$/);
+  importIds.push(invalidSameAccountImportId);
+  const invalidSameAccountRows = await pool
+    .request()
+    .input(
+      'spreadsheetImportId',
+      sql.BigInt,
+      invalidSameAccountImportId
+    )
+    .query(`
+      SELECT
+        SpreadsheetImportRowId,
+        CONVERT(char(10), TransactionDate, 23) AS TransactionDate,
+        Description,
+        Status,
+        ExpenseAccountName,
+        IncomeAccountName,
+        ReviewMessage
+      FROM dbo.SpreadsheetImportRows
+      WHERE SpreadsheetImportId = @spreadsheetImportId;
+    `);
+  assert.equal(invalidSameAccountRows.recordset.length, 1);
+  const invalidSameAccountStaged = invalidSameAccountRows.recordset[0];
+  assert.equal(invalidSameAccountStaged.Status, 'NeedsReview');
+  assert.match(
+    invalidSameAccountStaged.ReviewMessage,
+    /Giroconto sullo stesso conto non collegabile/
+  );
+  assert.equal(invalidSameAccountStaged.ExpenseAccountName, smokeAccountName);
+  assert.equal(invalidSameAccountStaged.IncomeAccountName, smokeAccountName);
+  const invalidSameAccountPreview = await fetch(
+    `${baseUrl}${invalidSameAccountPath}`,
+    { headers: { cookie } }
+  );
+  assert.equal(invalidSameAccountPreview.status, 200);
+  assert.match(
+    await invalidSameAccountPreview.text(),
+    /Giroconto sullo stesso conto non collegabile/
+  );
+  const invalidSameAccountConfirmForm = new FormData();
+  invalidSameAccountConfirmForm.append('action', 'confirm');
+  invalidSameAccountConfirmForm.append(
+    'rowId',
+    String(invalidSameAccountStaged.SpreadsheetImportRowId)
+  );
+  invalidSameAccountConfirmForm.append(
+    'transactionDate',
+    invalidSameAccountStaged.TransactionDate
+  );
+  invalidSameAccountConfirmForm.append(
+    'description',
+    invalidSameAccountStaged.Description
+  );
+  invalidSameAccountConfirmForm.append('rowStatus', 'Pending');
+  const invalidSameAccountConfirm = await postForm(
+    `${baseUrl}/api/spreadsheet-imports/${invalidSameAccountImportId}`,
+    invalidSameAccountConfirmForm
+  );
+  assert.equal(invalidSameAccountConfirm.status, 409);
+
   const unsupportedWorkbook = new ExcelJS.Workbook();
   const unsupportedSheet = unsupportedWorkbook.addWorksheet('Altro');
   unsupportedSheet.addRow(['Colonna']);
@@ -493,7 +686,12 @@ try {
   }
   console.log('Spreadsheet import smoke test passed.');
 } finally {
-  if (!keepData && importIds.length > 0) {
+  if (
+    !keepData &&
+    (importIds.length > 0 ||
+      smokePaymentMethodIds.length > 0 ||
+      smokeAccountId !== null)
+  ) {
     const transaction = new sql.Transaction(pool);
     await transaction.begin();
     try {
@@ -562,6 +760,33 @@ try {
               WHERE Movements.AccountId = Accounts.AccountId
             );
         `);
+      }
+      for (const paymentMethodId of smokePaymentMethodIds) {
+        await transaction
+          .request()
+          .input('paymentMethodId', sql.Int, paymentMethodId)
+          .query(
+            'DELETE FROM dbo.PaymentMethods WHERE PaymentMethodId = @paymentMethodId;'
+          );
+      }
+      if (smokeAccountId !== null) {
+        await transaction
+          .request()
+          .input('accountId', sql.Int, smokeAccountId)
+          .query(`
+            DELETE FROM dbo.AccountHolders
+            WHERE AccountId = @accountId;
+            DELETE FROM dbo.Accounts
+            WHERE AccountId = @accountId
+              AND NOT EXISTS (
+                SELECT 1 FROM dbo.PaymentMethods
+                WHERE AccountId = @accountId
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM dbo.Movements
+                WHERE AccountId = @accountId
+              );
+          `);
       }
       await transaction.commit();
     } catch (error) {

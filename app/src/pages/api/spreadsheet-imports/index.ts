@@ -5,6 +5,7 @@ import {
   parseSpeseCasaWorkbook,
   UnsupportedSpeseCasaWorkbookError
 } from '../../../../shared/spese-casa-workbook.mjs';
+import { getTransferValidationError } from '../../../../shared/payment-methods.mjs';
 import { getDatabasePool } from '../../../lib/db';
 import { isSameOriginRequest } from '../../../lib/request-security';
 
@@ -103,11 +104,15 @@ export const POST: APIRoute = async ({ request, redirect }) => {
       FROM dbo.Accounts;
     `),
     pool.request().query(`
-      SELECT PaymentMethodId, Name, IsActive
+      SELECT PaymentMethodId, Name, IsActive, AccountId
       FROM dbo.PaymentMethods;
     `)
   ]);
 
+  const activeEurAccountsById = new Map<
+    number,
+    { AccountId: number; Name: string }
+  >();
   const accountIdsByName = new Map<string, number>();
   const accountIdsByBank = new Map<string, number>();
   for (const account of accountsResult.recordset as Array<{
@@ -120,10 +125,15 @@ export const POST: APIRoute = async ({ request, redirect }) => {
     if (!account.IsActive || account.CurrencyCode !== 'EUR') {
       continue;
     }
-    accountIdsByName.set(normalize(account.Name), account.AccountId);
+    const accountId = Number(account.AccountId);
+    activeEurAccountsById.set(accountId, {
+      AccountId: accountId,
+      Name: account.Name
+    });
+    accountIdsByName.set(normalize(account.Name), accountId);
     const bankKey = normalize(account.BankName);
     if (!accountIdsByBank.has(bankKey)) {
-      accountIdsByBank.set(bankKey, account.AccountId);
+      accountIdsByBank.set(bankKey, accountId);
     }
   }
   const resolveAccountId = (accountName: string | null) => {
@@ -134,21 +144,48 @@ export const POST: APIRoute = async ({ request, redirect }) => {
     return accountIdsByName.get(key) ?? accountIdsByBank.get(key) ?? null;
   };
 
-  const paymentMethodIdsByName = new Map<string, number>();
+  const paymentMethodsByName = new Map<
+    string,
+    { PaymentMethodId: number; AccountId: number | null }
+  >();
   for (const paymentMethod of paymentMethodsResult.recordset as Array<{
     PaymentMethodId: number;
     Name: string;
     IsActive: boolean;
+    AccountId: number | null;
   }>) {
     if (paymentMethod.IsActive) {
-      paymentMethodIdsByName.set(
-        normalize(paymentMethod.Name),
-        paymentMethod.PaymentMethodId
-      );
+      paymentMethodsByName.set(normalize(paymentMethod.Name), {
+        PaymentMethodId: Number(paymentMethod.PaymentMethodId),
+        AccountId:
+          paymentMethod.AccountId === null
+            ? null
+            : Number(paymentMethod.AccountId)
+      });
     }
   }
-  const resolvePaymentMethodId = (name: string | null) =>
-    name ? paymentMethodIdsByName.get(normalize(name)) ?? null : null;
+  const resolvePaymentMethod = (name: string | null) =>
+    name ? paymentMethodsByName.get(normalize(name)) ?? null : null;
+  const resolveLegAccount = (
+    paymentMethod: { PaymentMethodId: number; AccountId: number | null } | null,
+    workbookAccountName: string | null
+  ) => {
+    if (paymentMethod?.AccountId != null) {
+      const referenceAccount = activeEurAccountsById.get(
+        paymentMethod.AccountId
+      );
+      if (referenceAccount) {
+        return {
+          accountId: referenceAccount.AccountId,
+          accountName: referenceAccount.Name
+        };
+      }
+    }
+    return {
+      accountId: resolveAccountId(workbookAccountName),
+      accountName: workbookAccountName
+    };
+  };
 
   type StagedRow = {
     rowNumber: number;
@@ -182,14 +219,17 @@ export const POST: APIRoute = async ({ request, redirect }) => {
 
   for (const row of parsed.rows) {
     const issues = [...row.issues];
-    const expensePaymentMethodId =
+    const expensePaymentMethod =
       row.expenseAmount !== null
-        ? resolvePaymentMethodId(row.expensePaymentModeName)
+        ? resolvePaymentMethod(row.expensePaymentModeName)
         : null;
-    const incomePaymentMethodId =
+    const incomePaymentMethod =
       row.incomeAmount !== null
-        ? resolvePaymentMethodId(row.incomePaymentModeName)
+        ? resolvePaymentMethod(row.incomePaymentModeName)
         : null;
+    const expensePaymentMethodId =
+      expensePaymentMethod?.PaymentMethodId ?? null;
+    const incomePaymentMethodId = incomePaymentMethod?.PaymentMethodId ?? null;
     if (row.expenseAmount !== null && expensePaymentMethodId === null) {
       issues.push('Modalità di pagamento uscita non presente nel database');
     }
@@ -197,17 +237,49 @@ export const POST: APIRoute = async ({ request, redirect }) => {
       issues.push('Modalità di pagamento entrata non presente nel database');
     }
 
-    const expenseAccountId =
-      row.expenseAmount !== null ? resolveAccountId(row.expenseAccountName) : null;
-    const incomeAccountId =
-      row.incomeAmount !== null ? resolveAccountId(row.incomeAccountName) : null;
-    if (
-      row.isTransfer &&
-      expenseAccountId !== null &&
-      incomeAccountId !== null &&
-      expenseAccountId === incomeAccountId
-    ) {
-      issues.push('Giroconto tra lo stesso conto non collegabile');
+    const expenseLegAccount =
+      row.expenseAmount !== null
+        ? resolveLegAccount(expensePaymentMethod, row.expenseAccountName)
+        : { accountId: null, accountName: null };
+    const incomeLegAccount =
+      row.incomeAmount !== null
+        ? resolveLegAccount(incomePaymentMethod, row.incomeAccountName)
+        : { accountId: null, accountName: null };
+    const expenseAccountId = expenseLegAccount.accountId;
+    const incomeAccountId = incomeLegAccount.accountId;
+    const expenseAccountName = expenseLegAccount.accountName;
+    const incomeAccountName = incomeLegAccount.accountName;
+    const sameAccountName =
+      expenseAccountName !== null &&
+      incomeAccountName !== null &&
+      normalize(expenseAccountName) === normalize(incomeAccountName);
+    const sameAccount =
+      expenseAccountId !== null && incomeAccountId !== null
+        ? expenseAccountId === incomeAccountId
+        : sameAccountName;
+    if (row.isTransfer && sameAccount) {
+      const sharedAccountId = expenseAccountId ?? incomeAccountId ?? 0;
+      const transferError = getTransferValidationError(
+        {
+          AccountId: sharedAccountId,
+          CurrencyCode: 'EUR',
+          Direction: 'Expense',
+          PaymentMethodId: expensePaymentMethodId,
+          PaymentMethodAccountId: expensePaymentMethod?.AccountId ?? null
+        },
+        {
+          AccountId: sharedAccountId,
+          CurrencyCode: 'EUR',
+          Direction: 'Income',
+          PaymentMethodId: incomePaymentMethodId,
+          PaymentMethodAccountId: incomePaymentMethod?.AccountId ?? null
+        }
+      );
+      if (transferError) {
+        issues.push(
+          'Giroconto sullo stesso conto non collegabile: servono due modalità di pagamento diverse riferite a quel conto'
+        );
+      }
     }
 
     const status: StagedRow['status'] =
@@ -255,8 +327,8 @@ export const POST: APIRoute = async ({ request, redirect }) => {
       incomePaymentMethodId,
       expensePaymentMethodName: row.expensePaymentModeName,
       incomePaymentMethodName: row.incomePaymentModeName,
-      expenseAccountName: row.expenseAccountName,
-      incomeAccountName: row.incomeAccountName,
+      expenseAccountName,
+      incomeAccountName,
       macroCategory: row.macroCategory,
       categoryName: row.categoryName,
       subcategoryName: row.subcategoryName,
